@@ -31,6 +31,12 @@ sudo docker exec crew kirocrew --help     # see the token subcommand
 
 Session links are short-lived by design. Mint immediately before use.
 
+New instances also carry a host launcher, `/usr/local/bin/kirocrew`, that runs
+`docker exec -i crew kirocrew "$@"` (a tty only when stdin and stdout are one). So
+`kirocrew doctor` and `kirocrew token --ttl 12h` work directly in an SSM session or over
+SSM `SendCommand`, which is what Remote Crew uses. The `sudo docker exec crew ...` form
+still works and is what older instances need.
+
 ## First-run bootstrap
 
 ### Sign in kiro-cli — USE THE DEVICE FLOW

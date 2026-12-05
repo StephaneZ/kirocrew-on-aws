@@ -1389,6 +1389,25 @@ Resources:
               WantedBy=multi-user.target
               UNIT
 
+              # ------------------------------------------------- 3b. host launcher
+              # kirocrew only exists INSIDE the container. A shim on the host lets an
+              # SSM session, or Remote Crew running 'kirocrew ...' over SSM
+              # SendCommand (root, no tty), reach it. Environment (KIROCREW_HOME,
+              # XDG_DATA_HOME) comes from the running container. No braces in the
+              # script: this block goes through Fn::Sub, which reads dollar-brace.
+              cat >/usr/local/bin/kirocrew <<'SHIM'
+              #!/bin/bash
+              # Run kirocrew inside the 'crew' container. A tty is allocated only when
+              # stdin and stdout both are one, so piped and SSM-run calls stay clean.
+              set -u
+              SUDO=""
+              [ "$(id -u)" -eq 0 ] || SUDO="sudo -n"
+              TTY="-i"
+              if [ -t 0 ] && [ -t 1 ]; then TTY="-it"; fi
+              exec $SUDO docker exec $TTY crew kirocrew "$@"
+              SHIM
+              chmod 0755 /usr/local/bin/kirocrew
+
               # --------------------------------------------------------- 4. health
               cat >/usr/local/bin/crew-health.sh <<SCRIPT
               #!/bin/bash
