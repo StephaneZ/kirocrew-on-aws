@@ -91,18 +91,38 @@ t=r'(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9._~^-]+)?'
 sys.exit(0 if len(sys.argv[1])<=500 and re.fullmatch(t+'(?:[, ]+'+t+')*',sys.argv[1]) else 1)
 PY
   ok "ExtraNpmPackages: $NPM_PKGS"
+  # The crew image has no Node, so the host downloads a pinned one (NodeVersion)
+  # into the data home. The template has a hash for 24.23.0, 26.14.0 and 22.23.5;
+  # any other version needs NodeSha256. The template's Rule says the same, later.
+  NODE_V=$(pval NodeVersion)
+  [[ -n "$NODE_V" ]] || NODE_V=$(sed -n '/^  NodeVersion:/,/^  [A-Za-z]/s/^ *Default: *\([0-9.]*\).*/\1/p' "$TEMPLATE" | head -1)
+  NODE_H=$(pval NodeSha256)
+  [[ "$NODE_V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "NodeVersion must be an exact version such as 24.23.0 (got: $NODE_V)"
+  [[ -z "$NODE_H" || "$NODE_H" =~ ^[0-9a-f]{64}$ ]] || die "NodeSha256 must be 64 lowercase hex characters or empty"
+  if [[ -z "$NODE_H" ]]; then
+    NODE_H=$(sed -n "s/^    '$NODE_V': {TarGz: \([0-9a-f]\{64\}\)}.*/\1/p" "$TEMPLATE" | head -1)
+    [[ -n "$NODE_H" ]] || die "NodeVersion $NODE_V has no hash pinned in the template. Set NodeSha256 to the SHA-256 of node-v$NODE_V-linux-arm64.tar.gz from https://nodejs.org/dist/v$NODE_V/SHASUMS256.txt, or use a pinned version."
+  fi
+  ok "Node.js $NODE_V (linux-arm64 .tar.gz), expected sha256 ${NODE_H:0:16}..."
+  # A HEAD request tells you now whether nodejs.org serves that file. It is a
+  # warning, not a failure: the host retries the download at every start.
+  NODE_URL="https://nodejs.org/dist/v$NODE_V/node-v$NODE_V-linux-arm64.tar.gz"
+  curl -fsSI --max-time 20 "$NODE_URL" >/dev/null 2>&1 \
+    && ok "nodejs.org serves $NODE_URL" \
+    || warn "could not HEAD $NODE_URL from here; check NodeVersion (the host retries the download at every start)"
   # The host refuses to start the gateway when ExtraNpmPackages is set and the
-  # crew image has no node or npm, and whether it has them is fixed by the image
-  # digest. Ask the image here, before the stack update replaces the host.
+  # crew image has no curl or python3 (the Node download needs both), and whether
+  # it has them is fixed by the image digest. Ask the image here, before the
+  # stack update replaces the host.
   IMG_DIGEST=$(pval ContainerImageDigest)
   [[ -n "$IMG_DIGEST" ]] || IMG_DIGEST=$(sed -n '/^  ContainerImageDigest:/,/^  [A-Za-z]/s/^ *Default: *\(sha256:[0-9a-f]*\).*/\1/p' "$TEMPLATE" | head -1)
   if command -v docker >/dev/null 2>&1 && [[ -n "$IMG_DIGEST" ]]; then
     docker run --rm --entrypoint sh "ghcr.io/kirodotdev/kirocrew@$IMG_DIGEST" -c \
-      'for t in node npm; do command -v $t >/dev/null 2>&1 || { echo "missing: $t"; exit 3; }; done; echo "node $(node -v) npm $(npm -v)"' \
-      || die "ExtraNpmPackages is set but node/npm is not in the crew image $IMG_DIGEST; the host would not start the gateway. Unset it, or use an image that has them."
-    ok "crew image has node and npm"
+      'for t in curl python3; do command -v $t >/dev/null 2>&1 || { echo "missing: $t"; exit 3; }; done; python3 -V' \
+      || die "ExtraNpmPackages is set but curl or python3 is not in the crew image $IMG_DIGEST; the host would not start the gateway. Unset it, or use an image that has them."
+    ok "crew image has curl and python3"
   else
-    warn "docker or the image digest is not available here, so node/npm in the crew image was not checked; the host refuses to start the gateway if they are missing"
+    warn "docker or the image digest is not available here, so curl and python3 in the crew image were not checked; the host refuses to start the gateway if they are missing"
   fi
 fi
 # front-door needs us-east-1 (CloudFront cert, CLOUDFRONT-scoped WAF); the template

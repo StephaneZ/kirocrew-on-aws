@@ -132,7 +132,17 @@
     {
       "ParameterKey": "ExtraNpmPackages",
       "ParameterValue": "",
-      "_comment": "Optional, any AccessMode. npm packages the host installs into the data home before the gateway starts (the ACP adapters of the coding agents). Empty = nothing is installed and nothing depends on node or npm. Example, with your own pins: @agentclientprotocol/claude-agent-acp@<version>,@agentclientprotocol/codex-acp@<version>,@github/copilot@1.0.100 (1.0.100 is the copilot version Kiro Crew 0.14.2 verifies; on 2026-12-05 the npm registry's latest were claude-agent-acp 0.114.0, codex-acp 2.13.0, copilot 1.0.121, read with `npm view <pkg> version`). Pin every entry and review it: npm packages run install scripts. When set, the crew image MUST contain node and npm or the host does not start the gateway; scripts/deploy.sh checks the image first. Changing it rolls the host (UserData changes); on a live host see runbook.md, Pre-installing agent CLIs."
+      "_comment": "Optional, any AccessMode. npm packages the host installs into the data home before the gateway starts (the ACP adapters of the coding agents). The crew image has no Node.js, so a non-empty value also makes the host download a pinned Node.js (NodeVersion) into the data home and install with that Node's npm (install scripts are skipped). Empty = nothing is downloaded or installed and nothing depends on curl, python3 or the network. Example with pins: @agentclientprotocol/claude-agent-acp@0.114.0,@agentclientprotocol/codex-acp@2.12.1,@github/copilot@1.0.100 (1.0.100 is the copilot version Kiro Crew 0.14.2 verifies; claude-agent-acp 0.114.0 and codex-acp 2.12.1 are each one release behind the registry's latest of 2026-12-05, 0.115.0 and 2.13.0, which were 1 and 3 days old; read current ones with `npm view <pkg> version`). When set, the crew image MUST contain curl and python3 or the host does not start the gateway; scripts/deploy.sh checks the image first. Changing it rolls the host (UserData changes); on a live host see runbook.md, Pre-installing agent CLIs."
+    },
+    {
+      "ParameterKey": "NodeVersion",
+      "ParameterValue": "24.23.0",
+      "_comment": "Optional. Exact Node.js version the host downloads (linux-arm64 tar.gz from nodejs.org) when ExtraNpmPackages is not empty. Default 24.23.0 (Krypton LTS). The template pins the SHA-256 of 24.23.0, 26.14.0 and 22.23.5; any other version needs NodeSha256. Ignored when ExtraNpmPackages is empty."
+    },
+    {
+      "ParameterKey": "NodeSha256",
+      "ParameterValue": "",
+      "_comment": "Optional. SHA-256 of node-v<NodeVersion>-linux-arm64.tar.gz from that release's SHASUMS256.txt. Empty = use the hash pinned in the template for NodeVersion. The host refuses a download whose hash differs."
     }
   ]
 }

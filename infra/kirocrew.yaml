@@ -25,7 +25,7 @@ Metadata:
       - Label: {default: Company sign-in defaults (optional)}
         Parameters: [KiroSsoStartUrl, KiroSsoRegion]
       - Label: {default: Agent CLIs to pre-install (optional)}
-        Parameters: [ExtraNpmPackages]
+        Parameters: [ExtraNpmPackages, NodeVersion, NodeSha256]
     ParameterLabels:
       AccessMode: {default: How humans reach the dashboard}
       NetworkMode: {default: Reuse an existing VPC or create one}
@@ -41,6 +41,8 @@ Metadata:
       KiroSsoStartUrl: {default: Company sign-in URL (IAM Identity Center access portal)}
       KiroSsoRegion: {default: Company sign-in region}
       ExtraNpmPackages: {default: npm packages to install on the data home (agent CLI adapters)}
+      NodeVersion: {default: Node.js version downloaded for those packages}
+      NodeSha256: {default: SHA-256 of that Node.js tarball (only for a version not pinned here)}
 
 Parameters:
 
@@ -374,9 +376,35 @@ Parameters:
       gateway starts, for example the ACP adapters of the coding agents
       (@agentclientprotocol/claude-agent-acp, @agentclientprotocol/codex-acp,
       @github/copilot). Written to /etc/crew/crew.env as CREW_NPM_PACKAGES.
-      Pin a version on every entry: npm packages run install scripts as the
-      crew user. Empty installs nothing. Needs npm in the crew image; with none,
-      the host logs one line and carries on.
+      Pin a version on every entry. The crew image has no Node, so a non-empty
+      value also makes the host download the pinned Node.js of NodeVersion from
+      nodejs.org into the data home and install with that Node's npm (install
+      scripts are skipped). Empty does nothing and downloads nothing. Needs
+      curl and python3 in the crew image; without them the gateway does not
+      start and the reason is logged.
+
+  NodeVersion:
+    Type: String
+    Default: 24.23.0
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    ConstraintDescription: An exact Node.js version such as 24.23.0, with no leading v.
+    Description: >-
+      Node.js the host downloads (linux-arm64 tarball from
+      https://nodejs.org/dist/) when ExtraNpmPackages is not empty. 24.23.0 is
+      the Krypton LTS line (Node 22 or newer is required by claude-agent-acp).
+      A version the template has no hash for needs NodeSha256. Ignored when
+      ExtraNpmPackages is empty.
+
+  NodeSha256:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([0-9a-f]{64})?$'
+    ConstraintDescription: 64 lowercase hex characters, or empty.
+    Description: >-
+      Optional. SHA-256 of node-v<NodeVersion>-linux-arm64.tar.gz, taken from
+      SHASUMS256.txt of that release (and checked against its .asc signature).
+      Empty uses the hash pinned in this template for NodeVersion. Required for
+      any other NodeVersion. The host refuses a download whose hash differs.
 
 Rules:
 
@@ -432,7 +460,36 @@ Rules:
           certificate and the CLOUDFRONT-scoped WAF web ACL can only exist there,
           and a single-region template cannot create them from elsewhere.
 
+  # A Node.js version with no pinned hash needs an explicit NodeSha256. Without
+  # this the lookup below fails the update with a bare "Unable to get mapping".
+  NodeVersionNeedsHash:
+    RuleCondition: !Not [!Equals [!Ref ExtraNpmPackages, '']]
+    Assertions:
+      - Assert: !Or
+          - !Not [!Equals [!Ref NodeSha256, '']]
+          - !Contains [['24.23.0', '26.14.0', '22.23.5'], !Ref NodeVersion]
+        AssertDescription: >-
+          NodeVersion has no hash pinned in this template. Set NodeSha256 to the
+          SHA-256 of node-v<NodeVersion>-linux-arm64.tar.gz from that release's
+          SHASUMS256.txt, or use 24.23.0, 26.14.0 or 22.23.5.
+
+# SHA-256 of node-v<version>-linux-arm64.tar.gz, read from the SHASUMS256.txt of
+# each release on nodejs.org over https on 2026-12-05. For each of the three the
+# file's .txt.asc signature also verified against the nodejs/release-keys keyring
+# (good signature by key 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356, which is
+# listed in keys.list), and the signed text carries the same hash. The 24.23.0
+# tarball was downloaded from nodejs.org and hashed to its value too. Add a
+# line, with the same checks, to offer another version without NodeSha256, and
+# add it to the list in the Rule above.
+Mappings:
+  NodeArm64Sha256:
+    '24.23.0': {TarGz: bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd}
+    '26.14.0': {TarGz: 206121672327663b8b41d73a3a72bd412f4e5d336aad55cbdb3abe4af06787c7}
+    '22.23.5': {TarGz: 8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3}
+
 Conditions:
+  HasNodeSha256: !Not [!Equals [!Ref NodeSha256, '']]
+  NpmRequested: !Not [!Equals [!Ref ExtraNpmPackages, '']]
   MfaEnabled: !Not [!Equals [!Ref MfaMode, 'OFF']]
   IsFrontDoor: !Equals [!Ref AccessMode, front-door]
   # Chooses the ALB action only. It does NOT gate any Cognito resource: those stay
@@ -1276,6 +1333,15 @@ Resources:
                 Effect: Allow
                 Action: ['logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams']
                 Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/kirocrew/${AWS::StackName}:*'
+              # Only when ExtraNpmPackages is set: cfn-init reads this stack's
+              # launch template metadata, which holds crew-node.py.
+              - !If
+                - NpmRequested
+                - Sid: ReadOwnInitMetadata
+                  Effect: Allow
+                  Action: 'cloudformation:DescribeStackResource'
+                  Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*'
+                - !Ref AWS::NoValue
               - Sid: PublishOwnMetrics
                 Effect: Allow
                 Action: 'cloudwatch:PutMetricData'
@@ -1299,6 +1365,97 @@ Resources:
 
   LaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      # crew-node.py does not ship in UserData: with it the rendered user data
+      # is over the guard (see the notes above UserData). It is written by
+      # cfn-init at boot, and only when ExtraNpmPackages is not empty. cfn-init
+      # needs aws-cfn-bootstrap and cloudformation:DescribeStackResource on this
+      # stack (InstanceRole, ReadOwnInitMetadata). If it fails the host logs a
+      # warning and carries on, and crew-npm.sh then skips the Node download.
+      # Editing this block alone does NOT replace the instance, because Init
+      # metadata is not part of the launch template: bump crew-generation in
+      # UserData to roll it. Comments live here, not in the file, and the file
+      # is run as: python3 -I - URL SHA256 VERSION ROOT < crew-node.py inside a
+      # one-shot crew container. It downloads with curl, hashes the tarball,
+      # refuses it on any mismatch, checks every tar member before it extracts
+      # anything (no absolute or '..' name, nothing outside node-v<version>-
+      # linux-arm64/, no setuid, setgid or sticky bit, no hard link, device or
+      # fifo, symlinks only when relative and inside the tree), unpacks with
+      # tarfile's 'tar' filter for files and directories into a '.new-' dir
+      # beside the target, then moves that dir to ROOT/current. Nothing is left
+      # at ROOT/current when any step fails. Symlinks are made by the script
+      # itself, never by tarfile: its own fallback for a refused symlink copies
+      # the target and, with the leading directory stripped, silently skips it
+      # instead, so a data home without symlinks would lose npm without a word
+      # (the 'data' filter is no help either: Python 3.10.12 to 3.12.0 resolve
+      # a link target against the wrong directory in it). include/ and share/ are
+      # skipped (3400 files of C++ headers that only node-gyp wants; shortcut: a
+      # package that compiles a native addon will fail, use a prebuilt one). A
+      # symlink the data home refuses becomes a two-line shell shim, which,
+      # untested on S3 Files, is the fallback for
+      # bin/npm, bin/npx and bin/corepack. .crew-node holds version|sha256 and
+      # is written inside the dir before the move, so it is atomic with it. The
+      # move is two renames (old away, new in): a crash between them leaves no
+      # current and the next start downloads again.
+      AWS::CloudFormation::Init:
+        config:
+          files:
+            /usr/local/bin/crew-node.py:
+              mode: '000644'
+              owner: root
+              group: root
+              content: |
+                import glob, hashlib, os, shutil, subprocess, sys, tarfile, tempfile
+                url, want, ver, root = sys.argv[1:5]
+                pre = 'node-v%s-linux-arm64' % ver
+                os.makedirs(root, exist_ok=True)
+                for d in glob.glob(root + '/.new-*'):
+                    shutil.rmtree(d, ignore_errors=True)
+                tgz = tempfile.mkstemp(suffix='.tgz')[1]
+                new = tempfile.mkdtemp(prefix='.new-', dir=root)
+                old = new + '.old'
+                try:
+                    subprocess.run(['curl', '-fsSL', '--proto', '=https', '--tlsv1.2', '--retry', '3', '--max-time', '900', '-o', tgz, url], check=True)
+                    h = hashlib.sha256()
+                    with open(tgz, 'rb') as f:
+                        for b in iter(lambda: f.read(1 << 20), b''):
+                            h.update(b)
+                    if h.hexdigest() != want:
+                        sys.exit('sha256 mismatch: got %s want %s' % (h.hexdigest(), want))
+                    t = tarfile.open(tgz)
+                    ms = t.getmembers()
+                    for m in ms:
+                        p = m.name.split('/')
+                        bad = m.name.startswith('/') or '..' in p or p[0] != pre or m.mode & 0o7000 or not (m.isfile() or m.isdir() or m.issym())
+                        if m.issym():
+                            bad = bad or m.linkname.startswith('/') or os.path.normpath(os.path.join(os.path.dirname(m.name), m.linkname)).split('/')[0] != pre
+                        if bad:
+                            sys.exit('refused tar member: ' + m.name)
+                    for m in ms:
+                        rel = m.name[len(pre) + 1:]
+                        if not rel or rel.split('/')[0] in ('include', 'share'):
+                            continue
+                        if not m.issym():
+                            m.name = rel
+                            t.extract(m, new, filter='tar')
+                            continue
+                        dst = os.path.join(new, rel)
+                        try:
+                            os.symlink(m.linkname, dst)
+                        except OSError:
+                            with open(dst, 'w') as f:
+                                f.write('#!/bin/sh\nexec "$(dirname "$0")/node" "$(dirname "$0")/%s" "$@"\n' % m.linkname)
+                            os.chmod(dst, 0o755)
+                    with open(os.path.join(new, '.crew-node'), 'w') as f:
+                        f.write('%s|%s\n' % (ver, want))
+                    cur = os.path.join(root, 'current')
+                    if os.path.lexists(cur):
+                        os.rename(cur, old)
+                    os.rename(new, cur)
+                finally:
+                    os.unlink(tgz)
+                    shutil.rmtree(new, ignore_errors=True)
+                    shutil.rmtree(old, ignore_errors=True)
     Properties:
       LaunchTemplateName: !Sub '${AWS::StackName}-${OwnerTag}'
       LaunchTemplateData:
@@ -1486,46 +1643,82 @@ Resources:
         # --- before: ( umask 077; printf 'CREW_NPM_PACKAGES=%s\n'
         # ---------------------------------------------- 2d. agent CLI packages
         # The gateway runs inside the container, so an 'npm i -g' on the host is
-        # invisible to it. ExtraNpmPackages (empty by default) lands in the
-        # root-only /etc/crew/crew.env as CREW_NPM_PACKAGES, which is the
-        # trigger: crew-npm.sh reads that variable from its own environment
-        # first and the file second, so an operator can set it on a live host
-        # without a stack update. channels.env is not used for this: crew-secrets
-        # rewrites it from the secret at every start and hands it to the gateway.
-        # The parameter pattern forbids every shell metacharacter and crew-npm.sh
-        # checks the same rule again, so a hand-edited file is held to it too.
+        # invisible to it, and the crew image has NO node or npm (it has curl and
+        # python3: Debian 13 with the official python:3.12 layers, curl added by
+        # apt). ExtraNpmPackages (empty by default) therefore means two things:
+        # download a pinned Node.js into the data home, then install the packages
+        # with that Node's npm. The values land in the root-only /etc/crew/crew.env
+        # as CREW_NPM_PACKAGES, CREW_NODE_VERSION and CREW_NODE_SHA256, and the
+        # first is the trigger: crew-npm.sh reads each variable from its own
+        # environment first and the file second, so an operator can set them on a
+        # live host without a stack update. channels.env is not used for this:
+        # crew-secrets rewrites it from the secret at every start and hands it to
+        # the gateway. The parameter pattern forbids every shell metacharacter and
+        # crew-npm.sh checks the same rule again, so a hand-edited file is held to
+        # it too; the version must be x.y.z and the hash 64 lowercase hex digits.
+        # NodeSha256Resolved is NodeSha256 when given, else the template Mapping's
+        # hash for NodeVersion, else empty (ExtraNpmPackages empty: nothing runs,
+        # and an unknown version never reaches the lookup). The Rule
+        # NodeVersionNeedsHash stops an unknown version without NodeSha256 at
+        # change-set time, with a message that says what to set.
+        # --- before: if [ -n '${ExtraNpmPackages}' ]; then
+        # crew-node.py is the one script too big for the UserData limit, so it is
+        # written by cfn-init from the LaunchTemplate's AWS::CloudFormation::Init
+        # metadata (see there). Only when the list is not empty, so an empty list
+        # adds no boot-time dependency. aws-cfn-bootstrap is installed when
+        # absent. The whole step is wrapped in { ...; } || echo so that a failure
+        # (no package, no route to the CloudFormation API, no permission) is one
+        # warning and the boot goes on: crew-npm.sh then logs that crew-node.py
+        # is missing and the gateway starts without the packages. Everything
+        # else a host needs to start never depends on cfn-init.
         # --- before: cat >/usr/local/bin/crew-npm.sh <<'SCRIPT'
-        # crew-npm.sh runs ONE one-shot container (same image digest, seccomp
-        # profile and mount as the gateway, entrypoint npm) that installs the
-        # list into /home/kirocrew/.npm-packages on the data home. Crew already
-        # searches {home}/.npm-packages/bin for claude-agent-acp, codex-acp and
-        # copilot (kiro_crew.env._EXTRA_PATH_DIRS), so the gateway needs no PATH
-        # change and the install survives host replacement. The marker file
-        # .npm-packages/.crew-npm-installed holds the image digest and the exact
-        # list: the same pair is skipped, a changed list or a new image digest
-        # installs again, so the first boot installs and later boots do nothing.
-        # npm only adds: a package dropped from the list stays on disk until
-        # someone deletes it. The npm cache goes to the container's /tmp so the
-        # data home does not grow. Empty list: no container, exit 0, in both
-        # steps, so nothing depends on node or npm unless the value is set.
+        # crew-npm.sh runs one-shot containers (same image digest, seccomp
+        # profile and mount as the gateway). The Node step is 'python3 -I -'
+        # reading /usr/local/bin/crew-node.py from stdin with the URL, the
+        # SHA-256, the version and /home/kirocrew/.node as arguments; it leaves
+        # .node/current (a plain directory, not a symlink, so nothing about the
+        # registration depends on the data home supporting symlinks) holding the
+        # unpacked linux-arm64 tarball and a .crew-node file with version|sha256.
+        # The npm step runs 'npm install -g --prefix /home/kirocrew/.npm-packages
+        # --ignore-scripts' with PATH starting at .node/current/bin, so npm and
+        # the packages' '#!/usr/bin/env node' find that Node. No package in the
+        # three agent CLIs has an install script (checked on 2026-12-05 over the
+        # whole 166-package tree), so --ignore-scripts costs nothing today and
+        # removes the supply-chain hook. Crew already searches
+        # {home}/.npm-packages/bin for claude-agent-acp, codex-acp and copilot
+        # (kiro_crew.env._EXTRA_PATH_DIRS), so the PATH needs no change for the
+        # packages; Node is registered by the gateway unit (see 3. gateway). The
+        # marker file .npm-packages/.crew-npm-installed holds the image digest,
+        # the Node version and the exact list: Node is downloaded only when
+        # .crew-node differs from version|sha256 or bin/node is gone, the packages
+        # install only when the marker differs from digest|version|list. A changed
+        # list reinstalls packages and keeps Node, a changed version does both, so
+        # the first boot installs and later boots do nothing. npm only adds: a
+        # package dropped from the list stays on disk until someone deletes it.
+        # The npm cache goes to the container's /tmp so the data home does not
+        # grow. Empty list: no container, exit 0, in both steps, so nothing
+        # depends on curl, python3 or the network unless the value is set.
         # Two unit lines call the script. 'crew-npm.sh check' is a DEPENDENCY
         # check, with no '-': when the list is non-empty it runs a one-shot
-        # container that must find node and npm in the image, and when it cannot
-        # the gateway does not start. A host that starts a half-configured crew
-        # is worse than one that says why it is down, and the answer is fixed by
-        # the digest, so ExtraNpmPackages with an image lacking npm fails the
-        # same way on every start (scripts/deploy.sh runs this check before the
-        # update). The message goes to the journal and to /dev/console, which
-        # 'aws ec2 get-console-output' reads without SSM; no CloudWatch agent
-        # ships ExecStartPre output, and the awslogs driver covers only the
-        # gateway container, which never starts. The unit then restarts every
-        # 10 s, and the GatewayUnhealthy alarm fires after about 10 minutes.
-        # A list that fails the pattern is skipped here and refused by the
-        # install step, so a typo in crew.env is not fatal. The install line
-        # keeps '-': registry or network trouble logs, exits 1, writes no marker,
-        # so the next start retries, and the gateway starts either way. If node
-        # or npm vanishes between the two steps (docker exit 127) it logs and
-        # exits 0. timeout 480 keeps a stalled registry under TimeoutStartSec.
+        # container that must find curl and python3 in the image, and when it
+        # cannot the gateway does not start. A host that starts a half-configured
+        # crew is worse than one that says why it is down, and the answer is
+        # fixed by the digest, so ExtraNpmPackages with an image lacking them
+        # fails the same way on every start (scripts/deploy.sh runs this check
+        # before the update). Reaching nodejs.org is deliberately NOT part of it:
+        # a flaky network must not keep the gateway down. The message goes to the
+        # journal and to /dev/console, which 'aws ec2 get-console-output' reads
+        # without SSM; no CloudWatch agent ships ExecStartPre output, and the
+        # awslogs driver covers only the gateway container, which never starts.
+        # The unit then restarts every 10 s, and the GatewayUnhealthy alarm fires
+        # after about 10 minutes. A list that fails the pattern is skipped here
+        # and refused by the install step, so a typo in crew.env is not fatal. The
+        # install line keeps '-': a download, hash, registry or network failure
+        # logs, exits 1, writes no marker, so the next start retries, and the
+        # gateway starts either way. timeout 840 (Node) and 480 (npm) keep each
+        # step under TimeoutStartSec, which systemd applies to each ExecStartPre
+        # command, not to all of them together. Untested live: how long
+        # unpacking about 2450 files takes on S3 Files.
         # No dollar-brace in the script: this block goes through Fn::Sub.
         # --- before: cat >/etc/systemd/system/crew-gateway.service <<UNIT
         # -------------------------------------------------------- 3. gateway
@@ -1533,6 +1726,17 @@ Resources:
         # crew-config.sh runs a container before the gateway, so the first boot
         # pulls the image inside the pre-start phase. systemd's default 90 s
         # start timeout is too short for that on a slow egress path.
+        # --- before: -e KIROCREW_NODE_BIN_DIR=/home/kirocrew/.node/current/bin
+        # Registers the downloaded Node for Crew. This is the operator override
+        # that kiro_crew.env.augmented_path reads on every call: it lists the
+        # directory right after Crew's own kirocrew dir and ahead of every guess,
+        # and the adapter ladder (launch._resolve_node_adapter_argv) and the
+        # child-process PATH both use augmented_path, so '#!/usr/bin/env node'
+        # resolves. Crew ignores it when the directory holds no node, so it is
+        # harmless with an empty ExtraNpmPackages and is always passed (a live
+        # host with only crew.env set still works). The 'node-bin-dir' marker
+        # file under the data home is NOT read by augmented_path (only by the
+        # build PATH helper), so it would not have made the adapters work.
         # --- before: cat >/usr/local/bin/kirocrew <<'SHIM'
         # ------------------------------------------------- 3b. host launcher
         # kirocrew only exists INSIDE the container. A shim on the host lets an
@@ -1780,51 +1984,61 @@ Resources:
               chmod +x /usr/local/bin/crew-config.sh
 
               mkdir -p /etc/crew
-              ( umask 077; printf 'CREW_NPM_PACKAGES=%s\n' '${ExtraNpmPackages}' >/etc/crew/crew.env )
+              ( umask 077; printf 'CREW_NPM_PACKAGES=%s\nCREW_NODE_VERSION=%s\nCREW_NODE_SHA256=%s\n' '${ExtraNpmPackages}' '${NodeVersion}' '${NodeSha256Resolved}' >/etc/crew/crew.env )
+              if [ -n '${ExtraNpmPackages}' ]; then
+                { [ -x /opt/aws/bin/cfn-init ] || dnf -y install aws-cfn-bootstrap; /opt/aws/bin/cfn-init -s ${AWS::StackName} -r LaunchTemplate --region ${AWS::Region}; } || echo "WARNING: cfn-init failed, so crew-node.py is missing and Node cannot be installed"
+              fi
 
               cat >/usr/local/bin/crew-npm.sh <<'SCRIPT'
               #!/bin/bash
               set -uo pipefail
               MOUNT=/mnt/crewhome
               ENVF=/etc/crew/crew.env
-              LIST=$(printenv CREW_NPM_PACKAGES || true)
-              [ -n "$LIST" ] || LIST=$(sed -n 's/^CREW_NPM_PACKAGES=//p' "$ENVF" 2>/dev/null | tail -n 1)
-              LIST=$(printf '%s' "$LIST" | tr -s ',[:space:]' ' ' | sed 's/^ //;s/ $//')
+              getv() { v=$(printenv "$1" || true); [ -n "$v" ] || v=$(sed -n "s/^$1=//p" "$ENVF" 2>/dev/null | tail -n 1); printf '%s' "$v"; }
+              LIST=$(getv CREW_NPM_PACKAGES | tr -s ',[:space:]' ' ' | sed 's/^ //;s/ $//')
               [ -n "$LIST" ] || { echo "no npm packages requested; nothing to do"; exit 0; }
               T='(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9._~^-]+)?'
               RE="^$T( $T)*\$"
               CHECK=0; [ $# -eq 0 ] || CHECK=1
               [[ $LIST =~ $RE ]] || { [ $CHECK -eq 1 ] && exit 0; echo "CREW_NPM_PACKAGES is not a list of plain npm registry specs; refusing"; exit 1; }
               IMG=ghcr.io/kirodotdev/kirocrew@${ContainerImageDigest}
+              SEC='--security-opt seccomp=/etc/crew/kirocrew-seccomp.json'
               if [ $CHECK -eq 1 ]; then
-                out=$(timeout 300 docker run --rm --entrypoint sh \
-                  --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \
-                  "$IMG" -c 'm=; for t in node npm; do command -v $t >/dev/null 2>&1 || m="$m $t"; done; [ -z "$m" ] || { echo "missing:$m"; exit 3; }; echo "node $(node -v) npm $(npm -v)"' 2>&1)
+                out=$(timeout 300 docker run --rm --entrypoint sh $SEC "$IMG" -c 'm=; for t in curl python3; do command -v $t >/dev/null 2>&1 || m="$m $t"; done; [ -z "$m" ] || { echo "missing:$m"; exit 3; }; python3 -V' 2>&1)
                 rc=$?
                 out=$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')
-                if [ $rc -eq 0 ]; then echo "node and npm are in the crew image: $out"; exit 0; fi
-                if [ $rc -eq 3 ]; then msg="ExtraNpmPackages is set but node/npm is not in the crew image ($out); unset it, or use an image that has them"
-                else msg="ExtraNpmPackages is set but the node/npm check could not run in the crew image (exit $rc: $out); unset it, or fix docker or the image"; fi
+                if [ $rc -eq 0 ]; then echo "curl and python3 are in the crew image ($out)"; exit 0; fi
+                if [ $rc -eq 3 ]; then msg="ExtraNpmPackages is set but the crew image lacks curl or python3 ($out); unset it or use another image"
+                else msg="ExtraNpmPackages is set but the curl/python3 check could not run (exit $rc: $out); unset it or fix docker"; fi
                 echo "FATAL: $msg" >&2
                 { echo "crew-npm: $msg" >/dev/console; } 2>/dev/null || true
                 exit 1
               fi
               mountpoint -q "$MOUNT" || { echo "data home not mounted; not installing npm packages"; exit 1; }
+              NV=$(getv CREW_NODE_VERSION); NH=$(getv CREW_NODE_SHA256)
+              [[ $NV =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $NH =~ ^[0-9a-f]{64}$ ]] || { echo "CREW_NODE_VERSION or CREW_NODE_SHA256 is missing or malformed (NodeVersion, NodeSha256); refusing"; exit 1; }
               MARK=$MOUNT/.npm-packages/.crew-npm-installed
-              WANT="$IMG|$LIST"
-              [ "$(cat "$MARK" 2>/dev/null)" != "$WANT" ] || { echo "npm packages already installed: $LIST"; exit 0; }
+              WANT="$IMG|$NV|$LIST"
+              ok=0; [ -x "$MOUNT/.node/current/bin/node" ] && [ "$(cat "$MOUNT/.node/current/.crew-node" 2>/dev/null)" = "$NV|$NH" ] && ok=1
+              [ $ok -eq 1 ] && [ "$(cat "$MARK" 2>/dev/null)" = "$WANT" ] && { echo "node $NV and npm packages already installed: $LIST"; exit 0; }
+              if [ $ok -eq 0 ]; then
+                [ -s /usr/local/bin/crew-node.py ] || { echo "crew-node.py is missing (cfn-init failed); not downloading node"; exit 1; }
+                echo "downloading node $NV into the data home"
+                timeout 840 docker run --rm -i --entrypoint python3 $SEC -v "$MOUNT:/home/kirocrew" "$IMG" -I - "https://nodejs.org/dist/v$NV/node-v$NV-linux-arm64.tar.gz" "$NH" "$NV" /home/kirocrew/.node </usr/local/bin/crew-node.py
+                rc=$?
+                [ $rc -eq 0 ] || { echo "node download or unpack failed (exit $rc); the gateway starts without these packages"; exit 1; }
+              fi
               set -f; set -- $LIST; set +f
               echo "installing npm packages into the data home: $*"
-              timeout 480 docker run --rm --entrypoint npm \
-                --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \
+              timeout 480 docker run --rm --entrypoint npm $SEC \
                 -v "$MOUNT:/home/kirocrew" \
                 -e KIROCREW_HOME=/home/kirocrew \
+                -e PATH=/home/kirocrew/.node/current/bin:/usr/local/bin:/usr/bin:/bin \
                 "$IMG" install -g --prefix /home/kirocrew/.npm-packages \
-                --cache /tmp/npm-cache --no-audit --no-fund "$@"
+                --cache /tmp/npm-cache --ignore-scripts --no-audit --no-fund "$@"
               rc=$?
-              if [ $rc -eq 127 ]; then echo "npm is not in the crew image; installed nothing (runbook: Pre-installing agent CLIs)"; exit 0; fi
               [ $rc -eq 0 ] || { echo "npm install failed (exit $rc); the gateway starts without these packages"; exit 1; }
-              printf '%s\n' "$WANT" >"$MARK" && echo "npm packages installed: $LIST"
+              printf '%s\n' "$WANT" >"$MARK" && echo "node $NV and npm packages installed: $LIST"
               SCRIPT
               chmod +x /usr/local/bin/crew-npm.sh
 
@@ -1856,6 +2070,7 @@ Resources:
                 -e KIROCREW_HOME=/home/kirocrew \\
                 -e XDG_DATA_HOME=/xdg-data \\
                 -e KIROCREW_BIND=0.0.0.0 ${CorsSpec} \\
+                -e KIROCREW_NODE_BIN_DIR=/home/kirocrew/.node/current/bin \\
                 ghcr.io/kirodotdev/kirocrew@${ContainerImageDigest}
               ExecStop=/usr/bin/docker stop crew
               [Install]
@@ -1921,6 +2136,13 @@ Resources:
               KiroSsoStartUrl: !Ref KiroSsoStartUrl
               KiroSsoRegion: !Ref KiroSsoRegion
               ExtraNpmPackages: !Ref ExtraNpmPackages
+              NodeSha256Resolved: !If
+                - HasNodeSha256
+                - !Ref NodeSha256
+                - !If
+                  - NpmRequested
+                  - !FindInMap [NodeArm64Sha256, !Ref NodeVersion, TarGz]
+                  - ''
               # Crew runs a DNS-rebinding barrier: the Host header must name a
               # host it serves, and the allowlist is derived from the CSRF origin
               # allowlist. Behind CloudFront the browser sends the custom domain,

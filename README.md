@@ -260,7 +260,9 @@ and the template object uploaded before validation runs.
 | `NotificationEmail` | — | Alarm destination. Must be confirmed after deploy |
 | `OwnerTag` | `kirocrew` | Distinguishes multiple Gateways in one account; globally unique names derive from stack name plus this |
 | `KiroSsoStartUrl`, `KiroSsoRegion` | — | Optional, any `AccessMode`. The IAM Identity Center access portal URL (`https://…/start`) and its region that the crew's **Company sign-in** form starts filled in with. Empty = nothing is set and an existing value is never cleared. See [Company sign-in defaults](#company-sign-in-defaults) |
-| `ExtraNpmPackages` | — | Optional, any `AccessMode`. Comma- or space-separated npm registry specs the host installs into the data home before the gateway starts, such as the ACP adapters of the coding agents. Empty = nothing is installed and nothing depends on node or npm. **When set, the crew image must contain node and npm, or the gateway does not start.** See [Pre-installing agent CLIs](#pre-installing-agent-clis) |
+| `ExtraNpmPackages` | — | Optional, any `AccessMode`. Comma- or space-separated npm registry specs the host installs into the data home before the gateway starts, such as the ACP adapters of the coding agents. Empty = nothing is downloaded, installed or checked. **The crew image has no Node.js, so a non-empty value also downloads a pinned Node.js** (`NodeVersion`) into the data home, and needs `curl` and `python3` in the image or the gateway does not start. See [Pre-installing agent CLIs](#pre-installing-agent-clis) |
+| `NodeVersion` | `24.23.0` | Exact Node.js version (the Krypton LTS line) downloaded from nodejs.org when `ExtraNpmPackages` is not empty. The template pins the SHA-256 of `24.23.0`, `26.14.0` and `22.23.5`; any other version needs `NodeSha256`. Ignored when `ExtraNpmPackages` is empty |
+| `NodeSha256` | — | Optional. SHA-256 of `node-v<NodeVersion>-linux-arm64.tar.gz` from that release's `SHASUMS256.txt`. Empty uses the hash pinned in the template. The host refuses a download whose hash differs |
 
 ### Company sign-in defaults
 
@@ -274,27 +276,42 @@ replaces the instance once. To apply the same on a live host without a stack upd
 
 ### Pre-installing agent CLIs
 
-The gateway runs inside the crew container, so an `npm i -g` on the host is invisible to it. `ExtraNpmPackages`
-(optional, default empty) installs npm packages into the data home instead, where they survive host
-replacement. Use it for the ACP adapters of the coding agents, pinned:
+The gateway runs inside the crew container, so an `npm i -g` on the host is invisible to it, and the crew image has
+**no Node.js and no npm**. When `ExtraNpmPackages` (optional, default empty) is not empty the host therefore does two
+things, both into the data home, where they survive host replacement: it downloads a pinned Node.js, then installs the
+listed npm packages with that Node's npm. Use it for the ACP adapters of the coding agents, pinned:
 
 ```
 @agentclientprotocol/claude-agent-acp@<version>,@agentclientprotocol/codex-acp@<version>,@github/copilot@1.0.100
 ```
 
-- **Trigger.** The value is written to the root-only `/etc/crew/crew.env` as `CREW_NPM_PACKAGES`. Two lines of the
-  gateway unit run `crew-npm.sh`. An empty value does nothing: no container, no dependency.
-- **Install.** One one-shot container (same image, seccomp profile and mount as the gateway) runs
-  `npm install -g --prefix /home/kirocrew/.npm-packages`. Crew already searches `~/.npm-packages/bin` for the
-  adapters, so no PATH change is needed. A marker file records the image digest and the exact list: the first boot
-  installs, later boots skip, a changed list or a new image installs again. A failed install is logged and does not
-  stop the gateway.
-- **Dependency.** A non-empty value requires `node` and `npm` in the crew image. A first step checks that in the
-  same image, and if either is missing **the gateway does not start**, with one line naming the setting. The answer
-  is fixed by the image digest, so `scripts/deploy.sh` runs the same check before it updates the stack.
+- **Trigger.** The value is written to the root-only `/etc/crew/crew.env` as `CREW_NPM_PACKAGES`, next to
+  `CREW_NODE_VERSION` and `CREW_NODE_SHA256`. Two lines of the gateway unit run `crew-npm.sh`. An empty value does
+  nothing: no container, no download, no dependency.
+- **Node.** One one-shot container (same image, seccomp profile and mount as the gateway) runs `crew-node.py`, a small
+  Python script that cfn-init writes to the host. It uses the `curl` and `python3` that the image already has. It
+  downloads `https://nodejs.org/dist/v<NodeVersion>/node-v<NodeVersion>-linux-arm64.tar.gz`, compares the SHA-256 with
+  the hash pinned in the template (or `NodeSha256`) and refuses on any difference. It checks every tar member before it
+  unpacks anything (no absolute or `..` name, no setuid bit, no hard link or device, symlinks only inside the tree), unpacks
+  into a temporary directory on the data home and renames it to `/home/kirocrew/.node/current`. A failure leaves nothing
+  at `current`. `include/` and `share/` are not unpacked.
+- **Registration.** The gateway unit passes `-e KIROCREW_NODE_BIN_DIR=/home/kirocrew/.node/current/bin`. Crew puts that
+  directory first on the PATH it builds for the adapters, so their `#!/usr/bin/env node` finds Node. (Crew's
+  `node-bin-dir` marker file is not used: Crew does not read it for adapters.) The variable is harmless when the
+  directory does not exist.
+- **Install.** A second one-shot container runs that Node's `npm install -g --prefix /home/kirocrew/.npm-packages
+  --ignore-scripts`. Crew already searches `~/.npm-packages/bin` for the adapters. A marker file records the image
+  digest, the Node version and the exact list: the first boot installs, later boots skip, a changed list, Node version or
+  image installs again. A failed download or install is logged, writes no marker, and does not stop the gateway; the
+  next start retries.
+- **Dependency.** A non-empty value requires `curl` and `python3` in the crew image. A first step checks that in the
+  same image, and if either is missing **the gateway does not start**, with one line naming the setting. The answer is
+  fixed by the image digest, so `scripts/deploy.sh` runs the same check before it updates the stack. Reaching
+  nodejs.org is not part of that check: a flaky network only delays the packages.
 - **Safety.** The parameter accepts registry specs only (letters, digits and `@ / . _ - ~ ^`, no quotes, `$`, `;`,
-  `|`, `&`, no `user/repo` or URL). npm packages run install scripts as the crew user: pin every version and
-  review the packages.
+  `|`, `&`, no `user/repo` or URL). The download is pinned by hash, not by trusting nodejs.org. npm lifecycle scripts
+  do not run (`--ignore-scripts`); the code in the packages still runs as the crew user, and so does the downloaded
+  Node. Pin every version and review the packages.
 
 The runbook has the live-host steps (no stack update), how to see what is installed, and how to change versions:
 [Pre-installing agent CLIs](runbook.md#pre-installing-agent-clis).

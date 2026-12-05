@@ -47,7 +47,7 @@ def _tag(name):
 
 for _n in ("Ref", "Sub", "GetAtt", "If", "Join", "Select", "Split", "Equals", "Not",
            "And", "Or", "Base64", "FindInMap", "ImportValue", "Condition", "GetAZs",
-           "Cidr", "Transform"):
+           "Cidr", "Transform", "Contains"):
     Loader.add_constructor("!" + _n, _tag(_n))
 
 
@@ -124,6 +124,9 @@ class Ctx:
             return all(self.ev(x) for x in v)
         if k == "Fn::Or":
             return any(self.ev(x) for x in v)
+        if k == "Fn::FindInMap":
+            m, k1, k2 = (str(self.ev(x)) for x in v)
+            return self.tpl["Mappings"][m][k1][k2]
         if k == "Fn::Base64":
             return self.ev(v)
         return {k: self.ev(v)}

@@ -241,61 +241,96 @@ edit blocks `config set`, as for `dashboard.url` above. Check the last run with
 
 ### Pre-installing agent CLIs
 
-The gateway runs inside the container, so `npm i -g` on the host does nothing for it. `ExtraNpmPackages` puts
-npm packages on the data home (`/mnt/crewhome/.npm-packages`, seen by the container as
-`/home/kirocrew/.npm-packages`). Crew searches `~/.npm-packages/bin` on its own, so the adapters are found without
-a PATH change. Empty (the default) does nothing and depends on nothing.
+The gateway runs inside the container, so `npm i -g` on the host does nothing for it, and the crew image has no Node.js
+or npm. When `ExtraNpmPackages` is not empty the host downloads a pinned Node.js into the data home
+(`/mnt/crewhome/.node/current`, seen by the container as `/home/kirocrew/.node/current`) and installs the packages with
+that Node's npm into `/mnt/crewhome/.npm-packages` (`/home/kirocrew/.npm-packages`). Crew searches
+`~/.npm-packages/bin` on its own; the gateway unit adds `-e KIROCREW_NODE_BIN_DIR=/home/kirocrew/.node/current/bin`
+so the adapters' `#!/usr/bin/env node` finds Node. Empty (the default) does nothing, downloads nothing and depends on
+nothing.
 
-**How it runs.** The parameter is written to `/etc/crew/crew.env` (mode 0600) as `CREW_NPM_PACKAGES`. `crew-npm.sh`
-reads that variable from its environment first, the file second. The gateway unit calls it twice:
+**Parameters.** `ExtraNpmPackages` (the list), `NodeVersion` (default `24.23.0`), `NodeSha256` (only for a version the
+template does not pin; the template pins `24.23.0`, `26.14.0` and `22.23.5`). To pin another version, read the hash
+from `https://nodejs.org/dist/v<version>/SHASUMS256.txt` (the `linux-arm64.tar.gz` line), and if you can, check
+`SHASUMS256.txt.asc` against the keys in `https://github.com/nodejs/release-keys` with `gpg --verify`.
+
+**How it runs.** The values are written to `/etc/crew/crew.env` (mode 0600) as `CREW_NPM_PACKAGES`,
+`CREW_NODE_VERSION` and `CREW_NODE_SHA256`. `crew-npm.sh` reads each from its environment first, the file second.
+When the list is not empty, the boot script also runs `cfn-init` once (installing `aws-cfn-bootstrap` if absent) to
+write `/usr/local/bin/crew-node.py` from the LaunchTemplate's Init metadata; the instance role gets
+`cloudformation:DescribeStackResource` on this stack for that, only when the list is not empty. The gateway unit calls
+`crew-npm.sh` twice:
 
 | Unit line | What it does | If it fails |
 |---|---|---|
-| `ExecStartPre=/usr/local/bin/crew-npm.sh check` | List non-empty only: runs `node`/`npm` in the crew image | **Gateway does not start** |
-| `ExecStartPre=-/usr/local/bin/crew-npm.sh` | Installs when the marker differs | Logged, gateway starts |
+| `ExecStartPre=/usr/local/bin/crew-npm.sh check` | List non-empty only: runs `curl` and `python3` in the crew image | **Gateway does not start** |
+| `ExecStartPre=-/usr/local/bin/crew-npm.sh` | Downloads Node when `.node/current/.crew-node` differs from `version\|sha256`, then installs when the marker differs | Logged, gateway starts |
 
-**Set it on a live host without a stack update** (a stack update that changes the value also rolls the host):
+**Set it on a live host without a stack update** (the first stack update that carries this feature rolls the host
+anyway; this is for changing values after that). The host needs `crew-node.py`, which the stack keeps in the
+LaunchTemplate metadata. From a workstation with read access to the stack:
 
 ```
-sudo sh -c 'printf "CREW_NPM_PACKAGES=%s\n" "@agentclientprotocol/claude-agent-acp@<v>,@agentclientprotocol/codex-acp@<v>,@github/copilot@1.0.100" > /etc/crew/crew.env'
+aws cloudformation describe-stack-resource --stack-name <stack> --logical-resource-id LaunchTemplate --region <region> \
+  --query StackResourceDetail.Metadata --output text \
+  | python3 -c "import json,sys;print(json.loads(sys.stdin.read())['AWS::CloudFormation::Init']['config']['files']['/usr/local/bin/crew-node.py']['content'],end='')" > crew-node.py
+```
+
+Put that file on the host as `/usr/local/bin/crew-node.py` (for example through a Session Manager shell). Then:
+
+```
+sudo sh -c 'printf "CREW_NPM_PACKAGES=%s\nCREW_NODE_VERSION=%s\nCREW_NODE_SHA256=%s\n" "@agentclientprotocol/claude-agent-acp@<v>,@agentclientprotocol/codex-acp@<v>,@github/copilot@1.0.100" "24.23.0" "<sha256 of node-v24.23.0-linux-arm64.tar.gz>" > /etc/crew/crew.env'
 sudo chmod 600 /etc/crew/crew.env
 sudo systemctl restart crew-gateway.service
 ```
 
-Or run the steps by hand, with the gateway untouched: `sudo CREW_NPM_PACKAGES=<list> /usr/local/bin/crew-npm.sh check`
-and then the same without `check`. A value edited on the host is lost when the host is replaced; the parameter is
-what survives.
+Or run the steps by hand, with the gateway untouched: `sudo /usr/local/bin/crew-npm.sh check` and then the same without
+`check`, with the three variables in the environment. A value edited on the host is lost when the host is replaced; the
+parameters are what survive. The unit's `KIROCREW_NODE_BIN_DIR` line is there on every host built from this template;
+on an older host, add `-e KIROCREW_NODE_BIN_DIR=/home/kirocrew/.node/current/bin` to the `docker run` in
+`/etc/systemd/system/crew-gateway.service` and `sudo systemctl daemon-reload` first.
 
 **See what is installed.**
 
 ```
+cat /mnt/crewhome/.node/current/.crew-node                # node version | sha256
 ls /mnt/crewhome/.npm-packages/bin
-cat /mnt/crewhome/.npm-packages/.crew-npm-installed      # image digest | exact list
-sudo journalctl -u crew-gateway.service | grep -i 'npm'
-sudo docker exec crew sh -c 'command -v claude-agent-acp codex-acp copilot; node -v; npm -v'
+cat /mnt/crewhome/.npm-packages/.crew-npm-installed      # image digest | node version | exact list
+sudo journalctl -u crew-gateway.service | grep -iE 'npm|node'
+sudo docker exec crew /home/kirocrew/.node/current/bin/node -v
 ```
 
-**Change versions.** Change the list (stack parameter, or `crew.env` then restart). The marker no longer matches, so
-the install runs again. npm only adds: a package you drop from the list stays under `.npm-packages` until you delete
-it (`sudo rm -rf /mnt/crewhome/.npm-packages`, then restart, reinstalls the whole list). A new `ContainerImageDigest`
-also reinstalls once.
+**Change versions.** Change the list or `NodeVersion` (stack parameters, or `crew.env` then restart). The marker no longer
+matches, so the work runs again: a new Node version downloads and unpacks again, then the packages reinstall. npm only adds: a
+package you drop from the list stays under `.npm-packages` until you delete it (`sudo rm -rf /mnt/crewhome/.npm-packages`,
+then restart, reinstalls the whole list). A new `ContainerImageDigest` also reinstalls once. Old Node versions do not pile up:
+`.node/current` is replaced.
 
-**If the gateway does not start after setting it.** The check found no `node` or `npm` in the crew image, or could not
-run (docker down, image pull failed). The unit retries every 10 s, the health metric reads 0 and the
-`GatewayUnhealthy` alarm mails after about 10 minutes. The reason is one line, `ExtraNpmPackages is set but node/npm
-is not in the crew image ...`, in `sudo journalctl -u crew-gateway.service` and on the EC2 console:
+**If the gateway does not start after setting it.** The check found no `curl` or `python3` in the crew image, or could not
+run (docker down, image pull failed). The unit retries every 10 s, the health metric reads 0 and the `GatewayUnhealthy`
+alarm mails after about 10 minutes. The reason is one line, `ExtraNpmPackages is set but the crew image lacks curl or
+python3 ...`, in `sudo journalctl -u crew-gateway.service` and on the EC2 console:
 `aws ec2 get-console-output --instance-id <id> --latest --output text --region <region> | grep crew-npm` (no SSM
 needed). Recover: either set the parameter to empty (the host rolls and starts without it), or on the host put
-`CREW_NPM_PACKAGES=` in `/etc/crew/crew.env` and `sudo systemctl restart crew-gateway.service`. If the image has no
-node and npm, the real fix is an image that has them: build one `FROM ghcr.io/kirodotdev/kirocrew@<digest>` with
-Node added, push it to a registry the host can pull from, and pin it (that needs a template change to the image
-reference; this stack does not have one yet). `scripts/deploy.sh` runs the same check against `ContainerImageDigest`
-before an update, so a bad combination is caught on your machine.
+`CREW_NPM_PACKAGES=` in `/etc/crew/crew.env` and `sudo systemctl restart crew-gateway.service`. `scripts/deploy.sh` runs the same
+check against `ContainerImageDigest` before an update, so a bad combination is caught on your machine.
 
-**Security.** npm packages run their install scripts, as the crew user, with network access, and what they install
-runs as that user inside the crew. The parameter pattern allows registry names with an optional version or tag only
-(no URLs, no `user/repo`, no flags). Pin an exact version on every entry, read the package before you add it, and
-treat a version bump as a code change.
+**If the gateway starts but the adapters are missing.** Read `sudo journalctl -u crew-gateway.service | grep -iE
+'npm|node'`. `crew-node.py is missing (cfn-init failed)`: cfn-init could not run (no `aws-cfn-bootstrap`, no route to the
+CloudFormation API, or the role lacks `cloudformation:DescribeStackResource`); fix that and restart, or place the file as
+above. `node download or unpack failed`: the line above it from `crew-node.py` says why (`sha256 mismatch`, `refused tar
+member`, curl error 6/7/28 = network). A mismatch means the pinned hash does not match what nodejs.org served: do not
+override it until you know why. `npm install failed`: registry or network; the next start retries and keeps the Node it has.
+To redo the Node step from scratch: `sudo rm -rf /mnt/crewhome/.node` and restart.
+
+**Security.** The host downloads an interpreter and runs it, and the packages it installs, as the crew user with network
+access. The download is pinned by SHA-256 (hash in the template, read from `SHASUMS256.txt` and checked against its
+`.asc` signature; or your own `NodeSha256`), the script refuses any tar member that could write outside the target or carry
+a setuid bit, and `npm install --ignore-scripts` means no package runs a lifecycle script at install time. What the packages
+do when the crew runs them is still code running as the crew user: pin an exact version on every entry, read the package
+before you add it, and treat a version bump as a code change. The parameter pattern allows registry names with an
+optional version or tag only (no URLs, no `user/repo`, no flags). Transitive dependencies are not pinned (there is no
+lockfile): the same list can install different dependency versions on different days.
 
 ### Confirm the alarm subscription
 
@@ -454,8 +489,10 @@ on an ephemeral signing key. Then this section and `crew-seed.sh` can go.
 
 EC2 refuses launch-template user data over 16384 raw bytes, counted after `Fn::Sub` expands it
 (`InvalidUserData.Malformed`). `cfn-lint` and `validate-template` do not check it, so the update
-only fails midway and rolls back. The boot script is about 12750 bytes with the live parameters (12850 with the three agent
-CLI packages in `ExtraNpmPackages`).
+only fails midway and rolls back. The boot script is about 14000 bytes with the live parameters (14300 with the three agent
+CLI packages in `ExtraNpmPackages`). The Node unpacker, `crew-node.py`, is not in it: it lives in the LaunchTemplate's
+`AWS::CloudFormation::Init` metadata, which has no such limit (an Init-only edit does not roll the host; bump
+`crew-generation` in the boot script to roll it).
 
 - Check it: `python3 scripts/render-userdata.py --params <params.json> --stack <name> --blocks`
   (needs PyYAML). It prints the size and the biggest blocks. `scripts/deploy.sh` runs it and stops
