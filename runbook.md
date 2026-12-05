@@ -217,6 +217,28 @@ middleware and its Host-header barrier both use 403, so the status alone does no
 which one refused. Distinguish them by scope: the Host barrier rejects *every* path including
 the shell, while a missing token leaves the shell working and fails only the API.
 
+### Company sign-in defaults (`agent.kas_sso_start_url` and `agent.kas_sso_region`)
+
+The stack parameters `KiroSsoStartUrl` and `KiroSsoRegion` set the starting values of the crew's Company
+sign-in form. `crew-config.sh` handles them like `dashboard.url` (`kirocrew config get`, then `config set`
+only when different), in every `AccessMode`, only for a non-empty parameter. **Empty = unchanged**: a value set
+by hand stays. A non-empty parameter is re-applied at each start, so it replaces a hand-set value.
+
+On a live host, without a stack update (neither key needs a restart):
+
+```
+sudo docker run --rm --entrypoint /usr/local/bin/kirocrew \
+  --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \
+  -v /mnt/crewhome:/home/kirocrew -e KIROCREW_HOME=/home/kirocrew \
+  ghcr.io/kirodotdev/kirocrew@<ContainerImageDigest> \
+  config set agent.kas_sso_start_url https://<portal>.awsapps.com/start
+# same again with: config set agent.kas_sso_region us-east-1
+```
+
+Or, while the Gateway runs: `sudo docker exec crew kirocrew config set agent.kas_sso_start_url <url>`. A held
+edit blocks `config set`, as for `dashboard.url` above. Check the last run with
+`sudo journalctl -u crew-gateway.service | grep -i kas_sso`.
+
 ### Confirm the alarm subscription
 
 The stack creates an SNS email subscription. AWS sends a confirmation mail to

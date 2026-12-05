@@ -118,6 +118,16 @@
       "ParameterKey": "OidcSessionTimeout",
       "ParameterValue": "28800",
       "_comment": "AuthProvider=oidc only. Seconds, 60-604800. 28800 = 8h (default). 604800 = 7 days."
+    },
+    {
+      "ParameterKey": "KiroSsoStartUrl",
+      "ParameterValue": "",
+      "_comment": "Optional, any AccessMode. IAM Identity Center access portal URL the crew's Company sign-in form starts filled in with, e.g. https://d-1234567890.awsapps.com/start. Empty = the host changes nothing and never clears a value you set by hand. Non-empty is applied at every gateway start. Changing it from empty to a value rolls the host once (UserData changes)."
+    },
+    {
+      "ParameterKey": "KiroSsoRegion",
+      "ParameterValue": "",
+      "_comment": "Optional. AWS region of that portal, e.g. us-east-1. Used only together with KiroSsoStartUrl. Empty = unchanged."
     }
   ]
 }

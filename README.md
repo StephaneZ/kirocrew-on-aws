@@ -259,6 +259,17 @@ and the template object uploaded before validation runs.
 | `LogRetentionDays` | `30` | CloudWatch log retention |
 | `NotificationEmail` | — | Alarm destination. Must be confirmed after deploy |
 | `OwnerTag` | `kirocrew` | Distinguishes multiple Gateways in one account; globally unique names derive from stack name plus this |
+| `KiroSsoStartUrl`, `KiroSsoRegion` | — | Optional, any `AccessMode`. The IAM Identity Center access portal URL (`https://…/start`) and its region that the crew's **Company sign-in** form starts filled in with. Empty = nothing is set and an existing value is never cleared. See [Company sign-in defaults](#company-sign-in-defaults) |
+
+### Company sign-in defaults
+
+`KiroSsoStartUrl` and `KiroSsoRegion` (both optional, default empty) fill in the crew's Company sign-in form
+(Crew keys `agent.kas_sso_start_url` and `agent.kas_sso_region`, no restart needed). When a parameter is
+non-empty the host sets its key before every Gateway start, only if the value differs. **Empty means unchanged**:
+nothing is called and a value you set by hand is never cleared. A non-empty parameter wins over a hand-set value
+at the next restart. Setting one on an existing stack changes the LaunchTemplate, so the Auto Scaling group
+replaces the instance once. To apply the same on a live host without a stack update, see the
+[runbook](runbook.md#company-sign-in-defaults-agentkas_sso_start_url-and-agentkas_sso_region).
 
 ### Two steps that need a human after `deploy.sh` finishes
 

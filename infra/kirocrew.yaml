@@ -22,6 +22,8 @@ Metadata:
         Parameters: [InstanceType, ContainerImageDigest, SeccompProfileCommit, SeccompProfileSha256]
       - Label: {default: Operations}
         Parameters: [LogRetentionDays, NotificationEmail, OwnerTag]
+      - Label: {default: Company sign-in defaults (optional)}
+        Parameters: [KiroSsoStartUrl, KiroSsoRegion]
     ParameterLabels:
       AccessMode: {default: How humans reach the dashboard}
       NetworkMode: {default: Reuse an existing VPC or create one}
@@ -34,6 +36,8 @@ Metadata:
       OidcClientSecretArn: {default: Secrets Manager ARN of the OIDC client secret}
       OidcScope: {default: OIDC scopes}
       OidcSessionTimeout: {default: ALB session length in seconds}
+      KiroSsoStartUrl: {default: Company sign-in URL (IAM Identity Center access portal)}
+      KiroSsoRegion: {default: Company sign-in region}
 
 Parameters:
 
@@ -322,6 +326,29 @@ Parameters:
     Description: >-
       Distinguishes one Gateway from another in the same account. Every globally
       unique name derives from the stack name plus this value.
+
+  # --- Company sign-in defaults. Optional, any AccessMode. Empty (the default)
+  # --- means the host does nothing and never clears a value already set.
+
+  KiroSsoStartUrl:
+    Type: String
+    Default: ''
+    MaxLength: 200
+    AllowedPattern: '^$|^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~/-]*)?$'
+    Description: >-
+      Optional. IAM Identity Center access portal URL that the crew's Company
+      sign-in form starts filled in with (Crew key agent.kas_sso_start_url),
+      such as https://d-1234567890.awsapps.com/start. Empty leaves the crew's
+      own value alone. Non-empty is applied at every gateway start.
+
+  KiroSsoRegion:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z]{2}(-[a-z]+)+-[0-9]{1,2}$'
+    Description: >-
+      Optional. AWS region of that portal (Crew key agent.kas_sso_region), such
+      as us-east-1. Used by the crew only together with KiroSsoStartUrl. Empty
+      leaves the crew's own value alone.
 
 Rules:
 
@@ -1414,12 +1441,18 @@ Resources:
         # force, when a held edit is already pending: the owner must Apply or
         # discard it first. Failing costs only the link, because the unit line
         # below starts with '-'.
-        # Front-door mode only: in ssm-only mode DashboardUrl is empty and the
+        # dashboard.url is front-door only: in ssm-only mode DashboardUrl is empty
+        # and that key is skipped. KiroSsoStartUrl and KiroSsoRegion (the Company
+        # sign-in form's starting values, Crew keys agent.kas_sso_start_url and
+        # agent.kas_sso_region, neither restart-marked) go through the same
+        # get-then-set in every AccessMode, each only when its parameter is
+        # non-empty. Empty means untouched: the script never clears a value. One
+        # key failing sets rc and the rest still run. With all three empty the
         # script does nothing. It runs only when the data home is mounted, so it
         # cannot seed a config.json that the real mount would hide.
         # Left out of the one-shot on purpose: ports, log driver, channels.env
         # and the xdg-data mount, none of which the setter reads.
-        # --- before: cur=$(kirocrew_run config get dashboard.url 2>/dev/null | tr -d '"[:sp
+        # --- before: cur=$(kirocrew_run config get "$1" 2>/dev/null | tr -d '"[:spa
         # Quotes and blanks are stripped so the compare does not depend on how
         # 'config get' prints a string.
         # --- before: cat >/etc/systemd/system/crew-gateway.service <<UNIT
@@ -1649,8 +1682,10 @@ Resources:
               #!/bin/bash
               set -euo pipefail
               URL='${DashboardUrl}'
+              SSO='${KiroSsoStartUrl}'
+              REG='${KiroSsoRegion}'
               MOUNT=/mnt/crewhome
-              [ -n "$URL" ] || { echo "no dashboard URL for this AccessMode; nothing to do"; exit 0; }
+              [ -n "$URL$SSO$REG" ] || { echo "no crew config to set; nothing to do"; exit 0; }
               mountpoint -q "$MOUNT" || { echo "data home not mounted; not writing config.json"; exit 1; }
               kirocrew_run() {
                 docker run --rm --entrypoint /usr/local/bin/kirocrew \
@@ -1659,13 +1694,16 @@ Resources:
                   -e KIROCREW_HOME=/home/kirocrew \
                   ghcr.io/kirodotdev/kirocrew@${ContainerImageDigest} "$@"
               }
-              cur=$(kirocrew_run config get dashboard.url 2>/dev/null | tr -d '"[:space:]' || true)
-              if [ "$cur" = "$URL" ]; then
-                echo "dashboard.url already $URL"
-                exit 0
-              fi
-              kirocrew_run config set dashboard.url "$URL"
-              echo "dashboard.url set to $URL"
+              rc=0
+              setkey() {
+                cur=$(kirocrew_run config get "$1" 2>/dev/null | tr -d '"[:space:]' || true)
+                [ "$cur" != "$2" ] || { echo "$1 already $2"; return 0; }
+                kirocrew_run config set "$1" "$2" && echo "$1 set to $2" || rc=1
+              }
+              [ -z "$URL" ] || setkey dashboard.url "$URL"
+              [ -z "$SSO" ] || setkey agent.kas_sso_start_url "$SSO"
+              [ -z "$REG" ] || setkey agent.kas_sso_region "$REG"
+              exit $rc
               SCRIPT
               chmod +x /usr/local/bin/crew-config.sh
 
@@ -1757,6 +1795,8 @@ Resources:
                 - IsFrontDoor
                 - !Sub 'https://${DomainName}'
                 - ''
+              KiroSsoStartUrl: !Ref KiroSsoStartUrl
+              KiroSsoRegion: !Ref KiroSsoRegion
               # Crew runs a DNS-rebinding barrier: the Host header must name a
               # host it serves, and the allowlist is derived from the CSRF origin
               # allowlist. Behind CloudFront the browser sends the custom domain,

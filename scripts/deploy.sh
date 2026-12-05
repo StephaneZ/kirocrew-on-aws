@@ -76,6 +76,10 @@ NETWORK_MODE=$(pval NetworkMode); NETWORK_MODE=${NETWORK_MODE:-existing}
 AUTH_PROVIDER=$(pval AuthProvider); AUTH_PROVIDER=${AUTH_PROVIDER:-cognito}
 [[ "$AUTH_PROVIDER" == "cognito" || "$AUTH_PROVIDER" == "oidc" ]] \
   || die "AuthProvider must be cognito or oidc (got: $AUTH_PROVIDER)"
+# Optional Company sign-in defaults: empty is fine (host changes nothing). The
+# template's AllowedPattern is the real gate; this just fails before the lint.
+SSO_URL=$(pval KiroSsoStartUrl)
+[[ -z "$SSO_URL" || "$SSO_URL" == https://* ]] || die "KiroSsoStartUrl must be empty or start with https:// (got: $SSO_URL)"
 # front-door needs us-east-1 (CloudFront cert, CLOUDFRONT-scoped WAF); the template
 # asserts it too. Checking here gives a readable failure instead of a rules
 # violation mid-create. ssm-only is not pinned.
