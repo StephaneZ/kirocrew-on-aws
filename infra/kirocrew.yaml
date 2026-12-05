@@ -400,9 +400,17 @@ Resources:
   # Key policies grant only the account root, which delegates authorisation to
   # IAM. Naming the instance role here instead would create a circular
   # dependency, since the role's policy has to name the keys.
+  #
+  # Everything that holds state, or is needed to read it, is Retain/Retain: both
+  # keys, the state bucket, the file system, the three secrets that are filled in
+  # by hand, and the user pool. Deleting the stack, or replacing one of these
+  # resources, leaves them in place. A deleted key makes the state bucket
+  # unreadable for good, so the keys matter as much as the bucket. See Teardown.
 
   StateKey:
     Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       Description: !Sub '${AWS::StackName} Crew durable state'
       EnableKeyRotation: true
@@ -460,6 +468,8 @@ Resources:
 
   SecretsKey:
     Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       Description: !Sub '${AWS::StackName} Crew secrets'
       EnableKeyRotation: true
@@ -488,6 +498,8 @@ Resources:
 
   ChannelSecret:
     Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       Name: !Sub '${AWS::StackName}/${OwnerTag}/channels'
       Description: Slack bot token, Slack app token, owner ID. Populated during bootstrap.
@@ -499,6 +511,8 @@ Resources:
 
   KiroCliSecret:
     Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       Name: !Sub '${AWS::StackName}/${OwnerTag}/kiro-cli'
       Description: >-
@@ -512,6 +526,8 @@ Resources:
 
   AuditEpochSecret:
     Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       Name: !Sub '${AWS::StackName}/${OwnerTag}/audit-epochs'
       Description: >-
@@ -1786,6 +1802,8 @@ Resources:
   UserPool:
     Type: AWS::Cognito::UserPool
     Condition: IsFrontDoor
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       UserPoolName: !Sub '${AWS::StackName}-${OwnerTag}'
       # No self-signup: this fronts a single-owner agent workspace.

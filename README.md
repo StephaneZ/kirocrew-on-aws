@@ -599,13 +599,21 @@ measurement worth having from it is quoted in this README and in `runbook.md`.
 aws cloudformation delete-stack --region us-east-1 --stack-name <stack>
 ```
 
-The state bucket and the log bucket carry `DeletionPolicy: Retain`, so **your data survives stack
-deletion** and you delete those buckets yourself when you actually mean to. Deleting the stack
-removes the Auto Scaling group, which terminates the instance. In `NetworkMode=existing` the stack
-never owned your VPC or NAT, so neither is touched.
+The state bucket, the file system, both KMS keys, the three hand-filled secrets, the user pool and
+the log bucket carry `DeletionPolicy: Retain` (and `UpdateReplacePolicy: Retain`), so **your data
+survives stack deletion** and you delete those yourself when you actually mean to. Deleting the
+stack removes the Auto Scaling group, which terminates the instance. In `NetworkMode=existing` the
+stack never owned your VPC or NAT, so neither is touched.
 
-The same mechanism applies to a failed create: rollback retains the bucket, and the next deploy under
-the same stack name collides with it. Either delete the leftover bucket or use a different stack name.
+As an extra guard, turn on termination protection, so `delete-stack` fails until you switch it off:
+
+```bash
+aws cloudformation update-termination-protection --region us-east-1 --stack-name <stack> --enable-termination-protection
+```
+
+The same mechanism applies to a failed create: rollback retains these resources, and the next deploy
+under the same stack name collides with them. Either delete the leftovers or use a different stack
+name. The full order for removing them by hand is in the runbook's Teardown section.
 
 ## Related
 

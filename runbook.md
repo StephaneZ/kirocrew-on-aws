@@ -426,11 +426,51 @@ the bucket.
 aws cloudformation delete-stack --region us-east-1 --stack-name <stack>
 ```
 
-The state bucket and the file system carry `DeletionPolicy: Retain`, so **your data survives
-stack deletion** and shows as `DELETE_SKIPPED`. Delete them by hand when you actually mean to.
+Everything that holds state, or is needed to read it, carries `DeletionPolicy: Retain` and
+`UpdateReplacePolicy: Retain`, so **your data survives stack deletion** (and a resource
+replacement) and shows as `DELETE_SKIPPED`:
 
-Note the same mechanism applies to a **failed create**: rollback retains the bucket, and the
-next deploy under the same stack name collides with it. Either delete the leftover bucket or
-deploy under a different stack name.
+| Kept | Why |
+|---|---|
+| `StateBucket`, `FileSystem` | the data home |
+| `StateKey`, `SecretsKey` | without the key the bucket and the secrets cannot be read |
+| `ChannelSecret`, `KiroCliSecret`, `AuditEpochSecret` | filled in by hand, not recreated by the template |
+| `UserPool` | holds the Cognito users |
+| `LogBucket` (front-door only) | ALB access logs |
+
+Not kept: the log group, the alarms, the aliases, the roles, the instance and the network.
+The aliases go with the stack, so a kept key is found by its id, not its alias.
+
+**Extra guard: termination protection** (run once per stack; `delete-stack` then fails until it
+is switched off):
+
+```
+aws cloudformation update-termination-protection --region us-east-1 --stack-name <stack> --enable-termination-protection
+```
+
+**To delete the stack on purpose**
+
+1. Scale to zero and wait until the PendingExports alarm is OK, so nothing is left unflushed.
+2. Write down the kept ids: `aws cloudformation describe-stack-resources --stack-name <stack>`.
+3. Switch termination protection off (`--no-enable-termination-protection`), then `delete-stack`.
+4. To remove the kept resources, in this order:
+   - Empty the state bucket in the S3 console (**Empty bucket** removes every version), then
+     `aws s3api delete-bucket --bucket <state-bucket>`. Same for the log bucket.
+   - Delete the file system (S3 console, or `aws s3files delete-file-system` on a CLI that has it).
+   - Delete the secrets. `--force-delete-without-recovery` frees the name at once; without it
+     the name stays taken for 30 days:
+     `aws secretsmanager delete-secret --secret-id <name> --force-delete-without-recovery`
+   - `aws cognito-idp delete-user-pool --user-pool-id <id>`
+   - Keys last, because a deleted key cannot be undone once its window ends:
+     `aws kms schedule-key-deletion --key-id <id> --pending-window-in-days 7`
+     (7 to 30 days; `cancel-key-deletion` works until the window ends).
+
+**Re-creating under the same stack name** collides with the kept bucket and secrets, whose names
+are fixed. Either finish step 4 first, or deploy under a different stack name or `OwnerTag`
+and leave the old data where it is.
+
+The same mechanism applies to a **failed create**: rollback retains these resources, and the
+next deploy under the same stack name collides with them. Delete the leftovers or deploy under
+a different stack name.
 
 With `NetworkMode=existing` the stack never owned your VPC or NAT, so neither is touched.
