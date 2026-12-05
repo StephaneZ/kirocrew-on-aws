@@ -260,6 +260,10 @@ is the easy one to get wrong, because a plain ALB never needs anything else:
 2. **The ALB subnets have a default route to a NAT or transit gateway.** `deploy.sh` check 1
    verifies this before creating anything.
 
+With `AuthProvider=oidc` the same applies, with the IdP in place of Cognito: the ALB calls
+`OidcTokenEndpoint` and then `OidcUserInfoEndpoint` server-side, so both hosts must be reachable over
+443 from the ALB subnets. If the IdP is only reachable inside a private network, this mode cannot work.
+
 Missing egress produces a *timeout* rather than a refusal, because the packets are dropped
 rather than rejected — which is why the symptom is a five-second hang and then a 500, and why
 it looks like an application fault when it is a network one.

@@ -21,6 +21,11 @@
       "_comment": "ONE issued ACM cert in us-east-1 covering DomainName. Serves both the CloudFront viewer connection and the ALB HTTPS listener, because the template is pinned to us-east-1. A wildcard cert works. Bring your own."
     },
     {
+      "ParameterKey": "AuthProvider",
+      "ParameterValue": "cognito",
+      "_comment": "front-door only; ignored in ssm-only. cognito (default) = the Cognito user pool, nothing more to configure. oidc = your own OpenID Connect IdP: use infra/params.example.oidc.json as the starting point. A params file without this key behaves as cognito."
+    },
+    {
       "ParameterKey": "NetworkMode",
       "ParameterValue": "existing",
       "_comment": "existing reuses a VPC and its NAT, which is usually free because you already pay for them. create builds a dedicated VPC."
@@ -73,6 +78,46 @@
       "ParameterKey": "MfaMode",
       "ParameterValue": "ON",
       "_comment": "ON requires TOTP. Only weaken this deliberately."
+    },
+    {
+      "ParameterKey": "OidcIssuer",
+      "ParameterValue": "",
+      "_comment": "AuthProvider=oidc only; leave empty for cognito. `issuer` from your IdP's https://<idp-host>/.well-known/openid-configuration. Must start with https://."
+    },
+    {
+      "ParameterKey": "OidcAuthorizationEndpoint",
+      "ParameterValue": "",
+      "_comment": "AuthProvider=oidc only. `authorization_endpoint` from the same discovery document. Must start with https://."
+    },
+    {
+      "ParameterKey": "OidcTokenEndpoint",
+      "ParameterValue": "",
+      "_comment": "AuthProvider=oidc only. `token_endpoint` from the same discovery document. The ALB calls it server-side over 443, so the ALB subnets need NAT egress."
+    },
+    {
+      "ParameterKey": "OidcUserInfoEndpoint",
+      "ParameterValue": "",
+      "_comment": "AuthProvider=oidc only. `userinfo_endpoint` from the same discovery document. Called server-side by the ALB over 443."
+    },
+    {
+      "ParameterKey": "OidcClientId",
+      "ParameterValue": "",
+      "_comment": "AuthProvider=oidc only. Client id of the confidential web client registered at your IdP, redirect URI https://<DomainName>/oauth2/idpresponse."
+    },
+    {
+      "ParameterKey": "OidcClientSecretArn",
+      "ParameterValue": "",
+      "_comment": "AuthProvider=oidc only. Full ARN of an existing Secrets Manager secret (same account) whose SecretString is the bare client secret. Not the secret itself. A new secret needs a new ARN."
+    },
+    {
+      "ParameterKey": "OidcScope",
+      "ParameterValue": "openid",
+      "_comment": "AuthProvider=oidc only. Space-separated; must include openid. Use `openid email` if your IdP returns the email claim only when asked."
+    },
+    {
+      "ParameterKey": "OidcSessionTimeout",
+      "ParameterValue": "28800",
+      "_comment": "AuthProvider=oidc only. Seconds, 60-604800. 28800 = 8h (default). 604800 = 7 days."
     }
   ]
 }

@@ -14,7 +14,7 @@ termination is measured at 134 seconds with no human involvement.
 
 | | What it is | Use it when |
 |---|---|---|
-| **Option A: this README** | One shared Gateway on EC2 with S3-backed state, self-healing and an optional Cognito front door | One person or one team identity owns the Gateway |
+| **Option A: this README** | One shared Gateway on EC2 with S3-backed state, self-healing and an optional front door (Cognito by default, or your own OIDC identity provider) | One person or one team identity owns the Gateway |
 | **[Option B: `option-b-eks-per-user/`](option-b-eks-per-user/README.md)** | One Kiro Crew pod per user on EKS, behind Cognito and a per-pod auth proxy (CDK, proof of concept) | Each person needs their own Kiro sign-in and their own Jira and MCP credentials |
 
 Kiro Crew itself also ships a one-command EC2 launcher, `kirocrew cloud launch`. It is the quickest way to try Crew on
@@ -49,10 +49,11 @@ Crew instance that keeps its memory across conversations, instead of each person
 short-lived agent.
 
 **Access from anywhere.** In `front-door` mode the dashboard is a normal HTTPS site on your domain,
-behind WAF and Cognito, so a phone browser is a first-class client.
+behind WAF and Cognito (or your own OIDC identity provider, see [Sign-in](#sign-in-cognito-or-oidc)),
+so a phone browser is a first-class client.
 
 **A shared team workspace.** Crew's memory, lessons and skills accumulate in one place. Cognito
-controls who reaches the dashboard; `OwnerTag` lets you run more than one Gateway in the same
+(or your OIDC identity provider) controls who reaches the dashboard; `OwnerTag` lets you run more than one Gateway in the same
 account without name collisions.
 
 **A private deployment for sensitive work.** The whole thing sits in your account, in private
@@ -73,12 +74,12 @@ flowchart LR
         r53["Route 53<br/>A-record alias<br/>needs YOUR hosted zone"]
         waf["AWS WAF · CLOUDFRONT scope<br/>rate limit 2000/IP → Block<br/>AWSManagedRulesCommonRuleSet"]
         cf["CloudFront<br/>TLS · CachingDisabled<br/>AllViewer origin policy"]
-        cognito["Cognito<br/>hosted UI · user pool<br/>MfaMode ON/OPTIONAL/OFF"]
+        cognito["Cognito (default) · hosted UI · user pool<br/>MfaMode ON/OPTIONAL/OFF<br/>or your OIDC IdP (AuthProvider=oidc)"]
     end
 
     subgraph vpc["VPC — private subnets · no public IP · IMDSv2"]
         subgraph az["One Availability Zone, pinned"]
-            alb["Internal ALB<br/>HTTPS listener<br/>authenticate-cognito"]
+            alb["Internal ALB<br/>HTTPS listener<br/>authenticate-cognito<br/>or authenticate-oidc"]
             ec2["EC2 Graviton4<br/>Docker + systemd<br/>gateway :5476"]
             asg["Auto Scaling group<br/>min = max = desired = 1"]
         end
@@ -140,7 +141,7 @@ Because nothing durable is on the instance, the Auto Scaling group can replace i
 is fixed at one instance — the data home is SQLite, so a second writer is not safe — and exists
 only to self-heal.
 
-In `ssm-only` mode there is no Route 53 record, no WAF, no CloudFront, no ALB and no Cognito, and
+In `ssm-only` mode there is no Route 53 record, no WAF, no CloudFront, no ALB and no Cognito or OIDC sign-in, and
 therefore no certificate and no domain requirement. You reach the dashboard by forwarding a port
 over AWS Systems Manager.
 
@@ -168,7 +169,7 @@ template before deploying.
 
 Owning a domain is not sufficient on its own.
 
-1. **A registered domain.** `authenticate-cognito` is valid only on an HTTPS listener, that listener
+1. **A registered domain.** `authenticate-cognito` (and `authenticate-oidc`) is valid only on an HTTPS listener, that listener
    needs a certificate matching the host CloudFront forwards, and ACM will not issue for a
    `cloudfront.net` name.
 2. **A Route 53 public hosted zone for that domain, in the same AWS account.** The stack creates an
@@ -179,6 +180,10 @@ Owning a domain is not sufficient on its own.
    template does not request or validate one. `deploy.sh` checks the status and refuses to continue
    if it is anything but `ISSUED`. A wildcard works, and **one certificate serves both** the
    CloudFront viewer connection and the ALB listener because the region is pinned.
+
+If you set `AuthProvider=oidc` there is a fourth: **an OIDC client at your identity provider, and its
+secret in Secrets Manager.** See [Sign-in: Cognito or OIDC](#sign-in-cognito-or-oidc). With the default
+`AuthProvider=cognito` you need nothing else.
 
 Without a domain, use `AccessMode=ssm-only`. You lose the browser front door and reach the dashboard
 over a forwarded port instead; nothing else changes.
@@ -239,7 +244,13 @@ and the template object uploaded before validation runs.
 | `DomainName`, `HostedZoneId` | — | Required when `AccessMode=front-door` |
 | `CertificateArn` | — | One ACM cert in us-east-1 covering `DomainName`; serves CloudFront **and** the ALB |
 | `InstanceType` | `r8g.large` | Graviton4, 2 vCPU / 16 GiB, ~$86/mo. Subagent concurrency scales with **memory**, so `r8g.xlarge` is the lever for wider fan-out |
-| `MfaMode` | `ON` | `ON` / `OPTIONAL` / `OFF`. Only weaken deliberately: this is a public endpoint fronting a shell-capable agent |
+| `AuthProvider` | `cognito` | `front-door` only; ignored in `ssm-only`. `cognito` (default) is the Cognito user pool this stack has always created. `oidc` signs people in at your own OpenID Connect identity provider. See [Sign-in: Cognito or OIDC](#sign-in-cognito-or-oidc) |
+| `MfaMode` | `ON` | Cognito only (`AuthProvider=cognito`). `ON` / `OPTIONAL` / `OFF`. Only weaken deliberately: this is a public endpoint fronting a shell-capable agent |
+| `OidcIssuer`, `OidcAuthorizationEndpoint`, `OidcTokenEndpoint`, `OidcUserInfoEndpoint` | — | `AuthProvider=oidc` only: **all four required**, each starting with `https://`. Copy `issuer`, `authorization_endpoint`, `token_endpoint` and `userinfo_endpoint` from your IdP's `/.well-known/openid-configuration`. Leave empty with `cognito` |
+| `OidcClientId` | — | `AuthProvider=oidc` only, required. Client id of the confidential web client you registered at the IdP |
+| `OidcClientSecretArn` | — | `AuthProvider=oidc` only, required. ARN of a Secrets Manager secret holding the client secret. Never the secret itself |
+| `OidcScope` | `openid` | `AuthProvider=oidc` only. Scopes requested at the IdP. Must include `openid`. Use `openid email` if your IdP returns email only when asked |
+| `OidcSessionTimeout` | `28800` | `AuthProvider=oidc` only. ALB session length in seconds, 60 to 604800. `28800` is 8 hours. In `cognito` mode the session is fixed at 28800 |
 | `ContainerImageDigest` | pinned | The multi-arch **index** digest, not a per-architecture one. Re-resolve with `verify-image.sh` |
 | `DataHomeUid`, `DataHomeGid` | `1000` | Create-only on the access point: changing either **replaces** it |
 | `LogRetentionDays` | `30` | CloudWatch log retention |
@@ -285,12 +296,143 @@ If the VPC already hosts another agentic system with its own IAM roles, consider
 `NetworkMode=create` with `EgressMode=nat-instance` instead: a dedicated network for a few dollars a
 month.
 
+## Sign-in: Cognito or OIDC
+
+`AuthProvider` (front-door only; ignored in `ssm-only`) chooses who signs people in. Both modes sit behind
+the same WAF, CloudFront and internal ALB, and both are followed by Crew's own session token.
+
+| | `AuthProvider=cognito` (default) | `AuthProvider=oidc` |
+|---|---|---|
+| ALB action | `authenticate-cognito` | `authenticate-oidc` |
+| User store | Cognito user pool this stack creates | Your identity provider (IdP) |
+| MFA | `MfaMode` (default `ON`) | Whatever your IdP enforces |
+| You must provide | Nothing extra | An OIDC client at the IdP, its secret in Secrets Manager, four endpoint URLs |
+| Parameters used | `MfaMode` | `Oidc*` (below) |
+
+**Cognito is the default and is unchanged.** A params file with no `AuthProvider` key behaves exactly as it
+did before this parameter existed: the same Cognito resources, the same listener action, the same outputs.
+
+### OIDC mode
+
+With `AuthProvider=oidc` the ALB uses its native `authenticate-oidc`, so any OpenID Connect identity
+provider that supports the authorization-code flow with a client secret works. The stack has no default
+IdP: you give it four endpoint URLs, a client id and the ARN of a client secret. The Cognito resources are
+still created and simply unused in this mode (see [Switching an existing stack](#switching-an-existing-stack)).
+
+#### What to create at any IdP
+
+1. **A confidential web client** (also called a web application, or a client with a secret), using the
+   **authorization code** flow.
+2. **Redirect URI:** `https://<DomainName>/oauth2/idpresponse`. It must match exactly, with no trailing slash.
+   The `OidcRedirectUri` stack output prints it.
+3. **Scopes:** `openid`. Add `email` if your IdP returns the email claim only when asked, and set `OidcScope`
+   to match (for example `openid email`).
+4. **Create a client secret** and copy it when it is shown. Many IdPs expire secrets: set a reminder before
+   the expiry date, because when it lapses sign-in fails for everyone.
+5. **Store the secret** in Secrets Manager in the same account and region as the stack. The
+   `SecretString` must be the bare secret, not JSON:
+
+   ```bash
+   aws secretsmanager create-secret --region us-east-1 --name kirocrew/oidc-client \
+     --secret-string "$(read -rs s; printf %s "$s")"
+   ```
+
+   Put the returned `ARN` in `OidcClientSecretArn`. The deploying role needs
+   `secretsmanager:GetSecretValue` on it, because CloudFormation resolves it at deploy time.
+   The listener only re-reads the secret when its properties change, so rotating the value in place is
+   not picked up. **To rotate: create a new secret (new ARN) and update the stack with that ARN.**
+6. **Read the discovery document** at `https://<idp-host>/.well-known/openid-configuration` and copy four
+   values into the stack parameters. Set `OidcClientId` to the client id and `OidcClientSecretArn` to the
+   ARN from step 5.
+
+   | Discovery field | Parameter |
+   |---|---|
+   | `issuer` | `OidcIssuer` |
+   | `authorization_endpoint` | `OidcAuthorizationEndpoint` |
+   | `token_endpoint` | `OidcTokenEndpoint` |
+   | `userinfo_endpoint` | `OidcUserInfoEndpoint` |
+
+   All four are required and must start with `https://`. The ID token must be signed and the user info
+   endpoint must answer for the access token. The ALB reads `sub` and `email`.
+7. **Decide who may sign in, at the IdP.** The ALB does not filter by claim: anyone the IdP lets through
+   the client reaches the dashboard. Restrict the client to the users or groups you want (an assignment,
+   an access policy or an internal-only client, depending on the IdP).
+8. **Network:** the ALB calls the token and user info endpoints itself, so those hosts must be reachable
+   over 443 from the ALB subnets (a NAT route). An IdP that is only reachable inside a private network
+   will not work.
+
+Copy `infra/params.example.oidc.json` for a ready-made OIDC params file.
+
+#### Example values for common IdPs
+
+Examples only, not defaults. The IdP's own discovery document is authoritative: if a value here differs
+from it, use the discovery document. Replace the `<...>` placeholders.
+
+| Parameter | Microsoft Entra ID (v2.0) | Okta (org authorization server) | Google |
+|---|---|---|---|
+| `OidcIssuer` | `https://login.microsoftonline.com/<tenant-id>/v2.0` | `https://<okta-domain>` | `https://accounts.google.com` |
+| `OidcAuthorizationEndpoint` | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/authorize` | `https://<okta-domain>/oauth2/v1/authorize` | `https://accounts.google.com/o/oauth2/v2/auth` |
+| `OidcTokenEndpoint` | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token` | `https://<okta-domain>/oauth2/v1/token` | `https://oauth2.googleapis.com/token` |
+| `OidcUserInfoEndpoint` | `https://graph.microsoft.com/oidc/userinfo` | `https://<okta-domain>/oauth2/v1/userinfo` | `https://openidconnect.googleapis.com/v1/userinfo` |
+
+| Parameter | Keycloak | Auth0 |
+|---|---|---|
+| `OidcIssuer` | `https://<host>/realms/<realm>` | `https://<tenant>.<region>.auth0.com/` (note the trailing slash) |
+| `OidcAuthorizationEndpoint` | `https://<host>/realms/<realm>/protocol/openid-connect/auth` | `https://<tenant>.<region>.auth0.com/authorize` |
+| `OidcTokenEndpoint` | `https://<host>/realms/<realm>/protocol/openid-connect/token` | `https://<tenant>.<region>.auth0.com/oauth/token` |
+| `OidcUserInfoEndpoint` | `https://<host>/realms/<realm>/protocol/openid-connect/userinfo` | `https://<tenant>.<region>.auth0.com/userinfo` |
+
+Notes per IdP:
+
+- **Microsoft Entra ID:** register an app with the Web platform (single tenant) and set
+  `requestedAccessTokenVersion` to `2` in the app manifest so the v2.0 issuer matches. To restrict sign-in,
+  set **Assignment required** on the app's Enterprise application and assign users or groups.
+  `<tenant-id>` is the Directory (tenant) ID. `graph.microsoft.com` also needs 443 egress.
+- **Okta:** a custom authorization server uses `https://<okta-domain>/oauth2/<server-id>` as the issuer, with
+  `.../v1/authorize`, `.../v1/token` and `.../v1/userinfo` under it. Check the discovery document of the server
+  you use. Restrict sign-in with the app's assignments.
+- **Google:** any Google account can sign in unless the OAuth consent screen is set to Internal (Google
+  Workspace only). An OAuth client has no per-user assignment.
+- **Keycloak:** older versions (before 17, or the legacy distribution) put `/auth` before `/realms`. Check
+  the discovery document.
+- **Auth0:** the issuer ends with `/`, and a custom domain changes every host. Check the discovery document.
+- **AWS IAM Identity Center:** not listed. Its customer-managed applications are SAML-based and this has not
+  been confirmed to work as an OIDC IdP for the ALB. Check the discovery document or the AWS docs before
+  relying on it, or federate it into one of the IdPs above.
+
+#### Session length
+
+`OidcSessionTimeout` is how long the ALB keeps a user signed in before sending them back to the IdP.
+The default is `28800` (8 hours, the same as Cognito mode). Use `604800` (7 days, the ALB maximum) at the
+price of a stolen cookie living longer. Allowed range: 60 to 604800.
+
+### Switching an existing stack
+
+The Cognito user pool, app client, hosted UI domain and client-secret object are created whenever
+`AccessMode=front-door`, in **both** modes. `AuthProvider` only changes which action the ALB listener
+and the `/api/*` rule use. So:
+
+- **Cognito to OIDC:** CloudFormation updates the listener and the rule in place. **Nothing is deleted
+  or replaced**, so the Cognito users survive. People can no longer sign in through Cognito; they sign in
+  at the IdP. `deploy.sh` prints a warning when it sees this switch. Expect everyone to sign in again; how
+  the ALB treats session cookies issued under the old action is not verified.
+- **OIDC back to Cognito:** the same, in reverse. Your Cognito users are still there.
+- **Cost of that choice:** an OIDC-only stack still carries an unused Cognito user pool and domain
+  (it has no active users, and Cognito bills per active user; the empty secret object costs the same as
+  in Cognito mode). To remove them, switch to OIDC first, confirm sign-in works, then delete
+  `CognitoClientSecret`, `UserPool`, `UserPoolClient`, `UserPoolDomain` and their two outputs from the
+  template in a separate change. That is deliberate and irreversible for the users in the pool.
+
+A new `AuthProvider` value is picked up on the next `deploy.sh` run with the updated params file.
+
 ## Using it
 
 ### Reach the dashboard
 
-In `front-door` mode, open the `DashboardUrl` output. Create your user in the Cognito user pool
-first — self-signup is disabled.
+In `front-door` mode, open the `DashboardUrl` output. With `AuthProvider=cognito`, create your user in
+the Cognito user pool first — self-signup is disabled. With `AuthProvider=oidc`, sign in with a user from
+your identity provider; the stack has no user store of its own, so access is whatever your IdP assigns to
+the OIDC client.
 
 In `ssm-only` mode, forward the port, then open `localhost:5476`:
 
@@ -394,8 +536,9 @@ itself.
 
 - Instance in a private subnet, no public IP, no key pair, IMDSv2 required with hop limit 1.
 - In `ssm-only` mode the host security group has **no ingress rule at all**.
-- Three layers in `front-door` mode: WAF and CloudFront, then Cognito, then Crew's own minted session
-  token. Cognito is additive and never replaces Crew's token.
+- Three layers in `front-door` mode: WAF and CloudFront, then Cognito (or your OIDC IdP when
+  `AuthProvider=oidc`), then Crew's own minted session token. The sign-in layer is additive and never
+  replaces Crew's token.
 - The state bucket is encrypted with a customer-managed key, versioned, Block Public Access fully on,
   and denies non-TLS requests.
 - Crew's OS sandbox stays enabled, via upstream's seccomp profile pinned by SHA256, rather than by

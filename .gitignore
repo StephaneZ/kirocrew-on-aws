@@ -5,6 +5,7 @@
 # certificate and email values. The example file is negated back in.
 infra/params*.json
 !infra/params.example.json
+!infra/params.example.oidc.json
 
 # Environment-specific verification records. These contain this account's ids,
 # VPC, subnets, security groups, filesystem and instance ids, and bucket names.

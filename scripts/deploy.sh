@@ -68,7 +68,14 @@ PY
 
 ACCESS_MODE=$(pval AccessMode);  ACCESS_MODE=${ACCESS_MODE:-ssm-only}
 NETWORK_MODE=$(pval NetworkMode); NETWORK_MODE=${NETWORK_MODE:-existing}
-ok "AccessMode=$ACCESS_MODE  NetworkMode=$NETWORK_MODE"
+AUTH_PROVIDER=$(pval AuthProvider); AUTH_PROVIDER=${AUTH_PROVIDER:-cognito}
+[[ "$AUTH_PROVIDER" == "cognito" || "$AUTH_PROVIDER" == "oidc" ]] \
+  || die "AuthProvider must be cognito or oidc (got: $AUTH_PROVIDER)"
+if [[ "$ACCESS_MODE" == "front-door" ]]; then
+  ok "AccessMode=$ACCESS_MODE  AuthProvider=$AUTH_PROVIDER  NetworkMode=$NETWORK_MODE"
+else
+  ok "AccessMode=$ACCESS_MODE  NetworkMode=$NETWORK_MODE"
+fi
 
 # ------------------------------------------------------- S3 Files availability
 step "S3 Files availability"
@@ -189,6 +196,40 @@ if [[ "$ACCESS_MODE" == "front-door" ]]; then
   for p in DomainName HostedZoneId CertificateArn; do
     [[ -n "$(pval "$p")" ]] || die "$p is required when AccessMode=front-door"
   done
+  # Sign-in provider checks run only for the chosen mode. cognito (the default,
+  # and what an old params file without AuthProvider gets) needs nothing extra.
+  if [[ "$AUTH_PROVIDER" == "oidc" ]]; then
+    for p in OidcClientId OidcClientSecretArn; do
+      [[ -n "$(pval "$p")" ]] || die "$p is required when AuthProvider=oidc"
+    done
+    # The four endpoints come from the IdP's discovery document
+    # (https://<idp-host>/.well-known/openid-configuration). All four, all https://.
+    for p in OidcIssuer OidcAuthorizationEndpoint OidcTokenEndpoint OidcUserInfoEndpoint; do
+      v=$(pval "$p")
+      [[ -n "$v" ]] \
+        || die "$p is required when AuthProvider=oidc: copy issuer, authorization_endpoint, token_endpoint and userinfo_endpoint from your IdP's /.well-known/openid-configuration"
+      [[ "$v" == https://* ]] || die "$p must start with https:// (got: $v)"
+    done
+    # The client secret is read by CloudFormation through a dynamic reference, so
+    # the secret must already exist. Read-only existence check; the value is never
+    # fetched.
+    secret_arn=$(pval OidcClientSecretArn)
+    "${AWS[@]}" secretsmanager describe-secret --secret-id "$secret_arn" \
+      --query 'ARN' --output text >/dev/null \
+      || die "OidcClientSecretArn: secret not found or not readable: $secret_arn"
+    ok "OidcClientSecretArn exists"
+    # Switching a live stack from Cognito to OIDC: say so out loud. Read-only; a
+    # stack that does not exist yet (first deploy) just prints nothing.
+    prev=$("${AWS[@]}" cloudformation describe-stacks --stack-name "$STACK" \
+      --query "Stacks[0].Parameters[?ParameterKey=='AuthProvider'].ParameterValue | [0]" \
+      --output text 2>/dev/null || true)
+    [[ -z "$prev" || "$prev" == "None" ]] && prev=cognito   # parameter absent: stack predates AuthProvider
+    if "${AWS[@]}" cloudformation describe-stacks --stack-name "$STACK" >/dev/null 2>&1 \
+       && [[ "$prev" != "oidc" ]]; then
+      warn "stack $STACK exists and is on AuthProvider=$prev: this update switches sign-in to OIDC."
+      warn "Cognito users can no longer sign in. The Cognito user pool is kept, not deleted, so you can switch back."
+    fi
+  fi
   for p in CertificateArn; do
     arn=$(pval "$p")
     st=$("${AWS[@]}" acm describe-certificate --certificate-arn "$arn" \

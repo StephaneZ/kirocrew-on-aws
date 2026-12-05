@@ -1,0 +1,123 @@
+{
+  "Parameters": [
+    {
+      "ParameterKey": "AccessMode",
+      "ParameterValue": "front-door",
+      "_comment": "OIDC sign-in needs front-door: a registered domain and ONE issued ACM certificate in us-east-1, which serves both CloudFront and the ALB."
+    },
+    {
+      "ParameterKey": "DomainName",
+      "ParameterValue": "crew.example.com",
+      "_comment": "e.g. crew.example.com. Required for front-door."
+    },
+    {
+      "ParameterKey": "HostedZoneId",
+      "ParameterValue": "Z0123456789ABCDEFGHIJ",
+      "_comment": "e.g. Z0123456789ABCDEFGHIJ. Required for front-door."
+    },
+    {
+      "ParameterKey": "CertificateArn",
+      "ParameterValue": "arn:aws:acm:us-east-1:111122223333:certificate/00000000-0000-0000-0000-000000000000",
+      "_comment": "ONE issued ACM cert in us-east-1 covering DomainName. Serves both the CloudFront viewer connection and the ALB HTTPS listener, because the template is pinned to us-east-1. A wildcard cert works. Bring your own."
+    },
+    {
+      "ParameterKey": "AuthProvider",
+      "ParameterValue": "oidc",
+      "_comment": "oidc = the ALB uses authenticate-oidc against your IdP. All Oidc* values below are then required (except OidcScope and OidcSessionTimeout, which have defaults)."
+    },
+    {
+      "ParameterKey": "NetworkMode",
+      "ParameterValue": "existing",
+      "_comment": "existing reuses a VPC and its NAT, which is usually free because you already pay for them. create builds a dedicated VPC."
+    },
+    {
+      "ParameterKey": "VpcId",
+      "ParameterValue": "vpc-EXAMPLE0000000000",
+      "_comment": "Required when NetworkMode=existing."
+    },
+    {
+      "ParameterKey": "PrivateSubnetIds",
+      "ParameterValue": "subnet-EXAMPLEA00000000,subnet-EXAMPLEB00000000",
+      "_comment": "Exactly two PRIVATE subnets in distinct AZs, each with a default route to a NAT or transit gateway. deploy.sh verifies this before creating anything."
+    },
+    {
+      "ParameterKey": "VpcCidr",
+      "ParameterValue": "10.20.0.0/16",
+      "_comment": "Only used when NetworkMode=create."
+    },
+    {
+      "ParameterKey": "EgressMode",
+      "ParameterValue": "nat-instance",
+      "_comment": "Only used when NetworkMode=create. nat-instance is roughly a tenth the cost of nat-gateway and becomes infrastructure you operate."
+    },
+    {
+      "ParameterKey": "InstanceType",
+      "ParameterValue": "r8g.large",
+      "_comment": "Graviton4, 2 vCPU / 16 GiB, ~$86/mo. Best price-performance shape meeting Crew's documented RAM floor. Subagent concurrency scales with MEMORY, so r8g.xlarge (32 GiB) is the lever for wider fan-out, not more cores."
+    },
+    {
+      "ParameterKey": "ContainerImageDigest",
+      "ParameterValue": "sha256:b6d0b9a3a666df30d99fcadc6a71ab83cbf4ed1c6521e1b81f0333c5553f3e90",
+      "_comment": "Multi-arch index digest of ghcr.io/kirodotdev/kirocrew:stable resolved 2026-08-14. Re-resolve and re-verify with scripts/verify-image.sh before deploying; do not assume this digest is current."
+    },
+    {
+      "ParameterKey": "LogRetentionDays",
+      "ParameterValue": "30"
+    },
+    {
+      "ParameterKey": "NotificationEmail",
+      "ParameterValue": "you@example.com",
+      "_comment": "Alarm destination. Email on purpose: alarm delivery must not depend on the Gateway being healthy."
+    },
+    {
+      "ParameterKey": "OwnerTag",
+      "ParameterValue": "kirocrew",
+      "_comment": "Lowercase, digits and hyphens. Distinguishes multiple Gateways in one account; every globally unique name derives from the stack name plus this."
+    },
+    {
+      "ParameterKey": "MfaMode",
+      "ParameterValue": "ON",
+      "_comment": "Cognito only. Ignored when AuthProvider=oidc (MFA is then whatever your IdP enforces). Leave it at ON."
+    },
+    {
+      "ParameterKey": "OidcIssuer",
+      "ParameterValue": "https://idp.example.com",
+      "_comment": "AuthProvider=oidc only; leave empty for cognito. `issuer` from your IdP's https://<idp-host>/.well-known/openid-configuration. Must start with https://."
+    },
+    {
+      "ParameterKey": "OidcAuthorizationEndpoint",
+      "ParameterValue": "https://idp.example.com/oauth2/authorize",
+      "_comment": "AuthProvider=oidc only. `authorization_endpoint` from the same discovery document. Must start with https://."
+    },
+    {
+      "ParameterKey": "OidcTokenEndpoint",
+      "ParameterValue": "https://idp.example.com/oauth2/token",
+      "_comment": "AuthProvider=oidc only. `token_endpoint` from the same discovery document. The ALB calls it server-side over 443, so the ALB subnets need NAT egress."
+    },
+    {
+      "ParameterKey": "OidcUserInfoEndpoint",
+      "ParameterValue": "https://idp.example.com/oauth2/userinfo",
+      "_comment": "AuthProvider=oidc only. `userinfo_endpoint` from the same discovery document. Called server-side by the ALB over 443."
+    },
+    {
+      "ParameterKey": "OidcClientId",
+      "ParameterValue": "EXAMPLE-CLIENT-ID",
+      "_comment": "AuthProvider=oidc only. Client id of the confidential web client registered at your IdP, redirect URI https://<DomainName>/oauth2/idpresponse."
+    },
+    {
+      "ParameterKey": "OidcClientSecretArn",
+      "ParameterValue": "arn:aws:secretsmanager:us-east-1:111122223333:secret:kirocrew/oidc-client-AbCdEf",
+      "_comment": "AuthProvider=oidc only. Full ARN of an existing Secrets Manager secret (same account) whose SecretString is the bare client secret. Not the secret itself. A new secret needs a new ARN."
+    },
+    {
+      "ParameterKey": "OidcScope",
+      "ParameterValue": "openid",
+      "_comment": "AuthProvider=oidc only. Space-separated; must include openid. Use `openid email` if your IdP returns the email claim only when asked."
+    },
+    {
+      "ParameterKey": "OidcSessionTimeout",
+      "ParameterValue": "28800",
+      "_comment": "AuthProvider=oidc only. Seconds, 60-604800. 28800 = 8h (default). 604800 = 7 days."
+    }
+  ]
+}
