@@ -1462,6 +1462,56 @@ Resources:
               fi
               echo "seccomp profile verified: $got"
 
+              # ------------------------------------------------- 2c. dashboard.url
+              # Crew builds the mobile link and the session-link URL from dashboard.url.
+              # Unset, the session link names http://localhost:5476 and
+              # /api/auth/mobile-link answers 409 external_origin_unavailable. The key
+              # lives only in config.json (no environment override) and Crew's own
+              # write-back fails on this mount (errno 524), so the host merges it in
+              # before each start. Front-door mode only: in ssm-only mode DashboardUrl is
+              # empty and the script does nothing. It writes only when the data home is
+              # mounted, so it cannot seed a config.json that the real mount would hide.
+              cat >/usr/local/bin/crew-config.sh <<'SCRIPT'
+              #!/bin/bash
+              set -euo pipefail
+              URL='${DashboardUrl}'
+              MOUNT=/mnt/crewhome
+              [ -n "$URL" ] || { echo "no dashboard URL for this AccessMode; nothing to do"; exit 0; }
+              mountpoint -q "$MOUNT" || { echo "data home not mounted; not writing config.json"; exit 1; }
+              python3 - "$URL" "$MOUNT/config.json" <<'PY'
+              import json, os, sys
+              url, path = sys.argv[1], sys.argv[2]
+              try:
+                  with open(path) as f:
+                      cfg = json.load(f)
+              except FileNotFoundError:
+                  cfg = {}
+              except ValueError as e:
+                  sys.exit("config.json is not valid JSON, left untouched: %s" % e)
+              if not isinstance(cfg, dict):
+                  sys.exit("config.json is not a JSON object, left untouched")
+              dash = cfg.get("dashboard", {})
+              if not isinstance(dash, dict):
+                  sys.exit("config.json dashboard is not an object, left untouched")
+              if dash.get("url") == url:
+                  print("dashboard.url already %s" % url)
+                  sys.exit(0)
+              dash["url"] = url
+              cfg["dashboard"] = dash
+              text = json.dumps(cfg, indent=2) + "\n"
+              tmp = path + ".tmp"
+              try:
+                  with open(tmp, "w") as f:
+                      f.write(text)
+                  os.replace(tmp, path)
+              except OSError:
+                  with open(path, "w") as f:      # shortcut: not atomic, only if the mount refuses rename
+                      f.write(text)
+              print("dashboard.url set to %s" % url)
+              PY
+              SCRIPT
+              chmod +x /usr/local/bin/crew-config.sh
+
               # -------------------------------------------------------- 3. gateway
               cat >/etc/systemd/system/crew-gateway.service <<UNIT
               [Unit]
@@ -1472,6 +1522,7 @@ Resources:
               Restart=always
               RestartSec=10
               ExecStartPre=-/usr/bin/docker rm -f crew
+              ExecStartPre=-/usr/local/bin/crew-config.sh
               ExecStartPre=/usr/bin/test -s /etc/crew/kirocrew-seccomp.json
               ExecStart=/usr/bin/docker run --rm --name crew \\
                 --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \\
@@ -1559,6 +1610,10 @@ Resources:
               echo "bootstrap complete"
 
             - PublishSpec: !If [IsFrontDoor, '5476:5476', '127.0.0.1:5476:5476']
+              DashboardUrl: !If
+                - IsFrontDoor
+                - !Sub 'https://${DomainName}'
+                - ''
               # Crew runs a DNS-rebinding barrier: the Host header must name a
               # host it serves, and the allowlist is derived from the CSRF origin
               # allowlist. Behind CloudFront the browser sends the custom domain,

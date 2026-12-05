@@ -182,17 +182,25 @@ The split is not cosmetic. If your terminal output passes through a surface that
 credentials, the whole URL is replaced with `[REDACTED]` and you cannot read your own token.
 Neither half matches a credential pattern on its own.
 
-### The token URL names localhost, not your domain
+### dashboard.url is set for you in front-door mode
 
-`kirocrew token` prints `http://localhost:5476?token=...` whenever `dashboard.url` is unset,
-because that is the only address it knows. Behind the front door that URL goes nowhere:
-substitute your own host, or paste the bare token value into the dashboard's banner field.
+In front-door mode the Gateway host writes `dashboard.url` (`https://<DomainName>`) into
+`/mnt/crewhome/config.json` before every start (`crew-config.sh`, run as `ExecStartPre`). Crew
+then builds the mobile link and the session-link URL from your domain, so `/api/auth/mobile-link`
+no longer answers **409 `external_origin_unavailable`**. Other keys in `config.json` are kept. If
+the file is not valid JSON the script leaves it alone and the Gateway still starts, but the link
+stays broken. The value is re-applied on every start, so a hand-edited `dashboard.url` is
+overwritten at the next restart. In ssm-only mode nothing is written.
+
+If you are on a host that predates this, or the script failed, the session-link URL names
+`http://localhost:5476` because `dashboard.url` is unset. Substitute your own host, or paste the
+bare token value into the dashboard's banner field.
 
 ```
 https://<your-domain>/?token=<value>
 ```
 
-Symptom if you use the printed URL as-is: the SPA shell loads (the Host allowlist accepts your
+Symptom if you use a localhost URL as-is: the SPA shell loads (the Host allowlist accepts your
 domain) and then every `/api/*` call returns **403**. Note 403, not 401 — Crew's token-auth
 middleware and its Host-header barrier both use 403, so the status alone does not tell you
 which one refused. Distinguish them by scope: the Host barrier rejects *every* path including

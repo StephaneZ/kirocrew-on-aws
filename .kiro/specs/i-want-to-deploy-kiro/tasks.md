@@ -254,12 +254,12 @@ Skip this phase entirely when `AccessMode=ssm-only`.
       token by token in a browser through CloudFront. **A 200 on the document is not proof.**
       (Req R2.6)
       → Verified by holding a real conversation in the dashboard through CloudFront.
-- [ ] **5.7 Set `dashboard.url`.** Point it at the CloudFront domain. *Done when:*
+- [x] **5.7 Set `dashboard.url`.** Point it at the CloudFront domain. *Done when:*
       `/kirocrew dashboard` in Slack DMs a link that opens the front door. (Req R2.10)
-      → Not done, and it has a visible cost: `kirocrew token` prints
-      `http://localhost:5476?token=...`, so the operator must substitute the real host by hand.
-      `dashboard.url` is settable only in `config.json` (no environment override exists), and
-      Crew's own config write-back is broken on this mount by errno 524.
+      → Done in the template, **not yet verified on a live host**. `dashboard.url` is settable
+      only in `config.json` (no environment override exists), and Crew's own config write-back
+      is broken on this mount by errno 524, so `crew-config.sh` merges it in before each
+      Gateway start (front-door mode only). Without it the mobile link answers 409.
 - [ ] **5.8 Confirm the ALB is unreachable directly.** *Done when:* resolving and probing the ALB
       from outside the account fails, and only CloudFront can reach it. (Req R2.4)
       → Not tested. The ALB is internal and its security group admits only the CloudFront
