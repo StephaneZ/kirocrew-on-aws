@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   Kiro Crew on AWS - a single always-on Crew Gateway with S3-backed state.
-  Region-locked to us-east-1: the CloudFront viewer certificate and the
-  CLOUDFRONT-scoped WAF web ACL must both be created there.
+  AccessMode front-door is region-locked to us-east-1: the CloudFront viewer
+  certificate and the CLOUDFRONT-scoped WAF web ACL must both be created there.
+  AccessMode ssm-only has no such constraint.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -360,11 +361,14 @@ Rules:
       - Assert: !Not [!Equals [!Ref VpcId, '']]
         AssertDescription: VpcId is required when NetworkMode is existing.
 
+  # Only front-door needs us-east-1. ssm-only creates no CloudFront, WAF or ALB
+  # certificate, so it may deploy in any region where S3 Files is available.
   RegionIsUsEast1:
+    RuleCondition: !Equals [!Ref AccessMode, front-door]
     Assertions:
       - Assert: !Equals [!Ref 'AWS::Region', us-east-1]
         AssertDescription: >-
-          This template must be deployed in us-east-1. The CloudFront viewer
+          AccessMode front-door must be deployed in us-east-1. The CloudFront viewer
           certificate and the CLOUDFRONT-scoped WAF web ACL can only exist there,
           and a single-region template cannot create them from elsewhere.
 
@@ -1984,7 +1988,7 @@ Resources:
 
 Outputs:
   StackRegion:
-    Description: Region this stack deployed into, which must be us-east-1.
+    Description: Region this stack deployed into (must be us-east-1 when AccessMode is front-door).
     Value: !Ref 'AWS::Region'
   ResolvedAccessMode:
     Description: Whether the public front door was created.

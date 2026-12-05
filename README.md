@@ -147,9 +147,11 @@ over AWS Systems Manager.
 
 ## Prerequisites
 
-**Region is us-east-1, and this is not a parameter.** CloudFront's viewer certificate and a
-`CLOUDFRONT`-scoped WAF web ACL can only exist in us-east-1. The template asserts this and fails
-fast.
+**`front-door` must be deployed in us-east-1.** CloudFront's viewer certificate and a
+`CLOUDFRONT`-scoped WAF web ACL can only exist in us-east-1. The template asserts this for
+`front-door` and fails fast. `ssm-only` is not pinned: pass `--region <r>` to `scripts/deploy.sh`
+(default `us-east-1`) for a region where S3 Files is available. Region availability of S3 Files
+is not verified here; `deploy.sh` checks that the API answers.
 
 ### Tools on your machine
 

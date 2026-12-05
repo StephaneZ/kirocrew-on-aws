@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy Kiro Crew on AWS.
 #
-#   scripts/deploy.sh --params infra/params.json [--stack kirocrew] [--profile P]
+#   scripts/deploy.sh --params infra/params.json [--stack kirocrew] [--profile P] [--region R]
 #
 # Order is deliberate: pre-flight the things CloudFormation cannot check, then
 # lint, then deploy. A subnet with no egress route produces a Gateway that never
@@ -27,6 +27,7 @@ while [[ $# -gt 0 ]]; do
     --params)  PARAMS="$2"; shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --template) TEMPLATE="$2"; shift 2 ;;
+    --region)  REGION="$2"; shift 2 ;;
     --validate-only) VALIDATE_ONLY=1; shift ;;
     -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -51,10 +52,6 @@ CALLER=$("${AWS[@]}" sts get-caller-identity --output json) || die "no usable AW
 ACCOUNT=$(python3 -c "import json,sys;print(json.load(sys.stdin)['Account'])" <<<"$CALLER")
 ok "account $ACCOUNT in $REGION"
 
-# Region is a hard constraint, and the template asserts it too. Checking here
-# gives a readable failure instead of a rules violation mid-create.
-[[ "$REGION" == "us-east-1" ]] || die "this template only deploys to us-east-1"
-
 pval() {  # read one parameter value out of the params file
   python3 - "$PARAMS" "$1" <<'PY'
 import json,sys
@@ -71,6 +68,12 @@ NETWORK_MODE=$(pval NetworkMode); NETWORK_MODE=${NETWORK_MODE:-existing}
 AUTH_PROVIDER=$(pval AuthProvider); AUTH_PROVIDER=${AUTH_PROVIDER:-cognito}
 [[ "$AUTH_PROVIDER" == "cognito" || "$AUTH_PROVIDER" == "oidc" ]] \
   || die "AuthProvider must be cognito or oidc (got: $AUTH_PROVIDER)"
+# front-door needs us-east-1 (CloudFront cert, CLOUDFRONT-scoped WAF); the template
+# asserts it too. Checking here gives a readable failure instead of a rules
+# violation mid-create. ssm-only is not pinned.
+if [[ "$ACCESS_MODE" == "front-door" && "$REGION" != "us-east-1" ]]; then
+  die "AccessMode=front-door only deploys to us-east-1 (got $REGION)"
+fi
 if [[ "$ACCESS_MODE" == "front-door" ]]; then
   ok "AccessMode=$ACCESS_MODE  AuthProvider=$AUTH_PROVIDER  NetworkMode=$NETWORK_MODE"
 else
