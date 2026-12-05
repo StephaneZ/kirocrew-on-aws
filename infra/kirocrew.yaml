@@ -769,6 +769,67 @@ Resources:
       DestinationCidrBlock: 0.0.0.0/0
       NatGatewayId: !Ref NatGateway
 
+  # ------------------------------------------------------------ NAT instance
+  # EgressMode=nat-instance. One t4g.micro in the public subnet masquerades the
+  # private subnets' outbound traffic. It has no instance profile and its only
+  # inbound path is 443 from inside the VPC, so nothing logs in to it.
+  # shortcut: a single standalone instance, so egress is lost if it fails or its
+  # AZ does (the Gateway is single-AZ anyway). Upgrade: a one-instance ASG, or
+  # EgressMode=nat-gateway.
+  NatInstanceSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateNatInstance
+    Properties:
+      GroupDescription: !Sub '${AWS::StackName} NAT instance'
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: HTTPS from inside the VPC (the Gateway host egresses on 443 only)
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+      Tags:
+        - {Key: Name, Value: !Sub '${AWS::StackName}-nat'}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: auto-delete, Value: 'no'}
+
+  NatHost:
+    Type: AWS::EC2::Instance
+    Condition: CreateNatInstance
+    # Needs the public default route before first boot: user data installs
+    # iptables over the internet gateway.
+    DependsOn: PublicDefaultRoute
+    Properties:
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64}}'
+      InstanceType: t4g.micro            # t4g.nano (0.5 GiB) is OOM-killed during `dnf install`
+      SubnetId: !Ref PublicSubnet1      # MapPublicIpOnLaunch=true gives it a public IP
+      SecurityGroupIds: [!Ref NatInstanceSg]
+      SourceDestCheck: false             # required to forward traffic not addressed to it
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash -xe
+          dnf -y install iptables-services
+          systemctl enable --now iptables
+          echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/custom-ip-forwarding.conf
+          sysctl -p /etc/sysctl.d/custom-ip-forwarding.conf
+          IFACE=$(ip -o -4 route show to default | awk '{print $5}')
+          iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
+          iptables -F FORWARD
+          service iptables save
+      Tags:
+        - {Key: Name, Value: !Sub '${AWS::StackName}-nat'}
+        - {Key: Project, Value: kirocrew-on-aws}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: auto-delete, Value: 'no'}
+
+  PrivateDefaultRouteViaNatInstance:
+    Type: AWS::EC2::Route
+    Condition: CreateNatInstance
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      InstanceId: !Ref NatHost
+
   PrivateSubnet1RtAssoc:
     Type: AWS::EC2::SubnetRouteTableAssociation
     Condition: CreateNetwork
