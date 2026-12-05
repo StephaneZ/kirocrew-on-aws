@@ -57,7 +57,7 @@
     },
     {
       "ParameterKey": "ContainerImageDigest",
-      "ParameterValue": "sha256:b6d0b9a3a666df30d99fcadc6a71ab83cbf4ed1c6521e1b81f0333c5553f3e90",
+      "ParameterValue": "sha256:7ba965385c0d7b060b3d9342ca3265911a9f9f9a24d5e71361122bfeb7ccdc6a",
       "_comment": "Multi-arch index digest of ghcr.io/kirodotdev/kirocrew:stable resolved 2026-08-14. Re-resolve and re-verify with scripts/verify-image.sh before deploying; do not assume this digest is current."
     },
     {

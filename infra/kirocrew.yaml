@@ -228,7 +228,9 @@ Parameters:
 
   ContainerImageDigest:
     Type: String
-    Default: sha256:b6d0b9a3a666df30d99fcadc6a71ab83cbf4ed1c6521e1b81f0333c5553f3e90
+    # Kiro Crew 0.14.2 (tag 0.14.2 == stable on 2026-12-04), kiro-cli 2.37.1.
+    # Provenance checked with scripts/verify-image.sh 0.14.2 (1 attestation).
+    Default: sha256:7ba965385c0d7b060b3d9342ca3265911a9f9f9a24d5e71361122bfeb7ccdc6a
     AllowedPattern: '^sha256:[0-9a-f]{64}$'
     Description: >-
       Multi-arch index digest of ghcr.io/kirodotdev/kirocrew. Pin the index
@@ -237,7 +239,7 @@ Parameters:
 
   SeccompProfileCommit:
     Type: String
-    Default: 41987ae89b9456868f6d93d3cbe36f94a1fc3635
+    Default: 1fc2f30f01f18aaec3892dc0b6d1739c06620c9c
     AllowedPattern: '^[0-9a-f]{40}$'
     Description: >-
       Full upstream commit SHA that SeccompProfileSha256 was computed at. Boot
