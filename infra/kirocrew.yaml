@@ -805,6 +805,9 @@ Resources:
       SubnetId: !Ref PublicSubnet1      # MapPublicIpOnLaunch=true gives it a public IP
       SecurityGroupIds: [!Ref NatInstanceSg]
       SourceDestCheck: false             # required to forward traffic not addressed to it
+      MetadataOptions:
+        HttpTokens: required             # IMDSv2
+        HttpPutResponseHopLimit: 1
       UserData:
         Fn::Base64: |
           #!/bin/bash -xe
@@ -814,6 +817,9 @@ Resources:
           sysctl -p /etc/sysctl.d/custom-ip-forwarding.conf
           IFACE=$(ip -o -4 route show to default | awk '{print $5}')
           iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
+          # Flush FORWARD on purpose: the security group is the filter (443 in from
+          # the VPC CIDR only), so the host adds no second rule set that could
+          # drift from it. A new outbound port needs a rule on NatInstanceSg.
           iptables -F FORWARD
           service iptables save
       Tags:
@@ -1270,6 +1276,21 @@ Resources:
               # therefore an instance replacement, which is how the rebuild drill is run
               # without a destructive terminate call. See docs/storage-verification.md.
               echo "crew-generation=2"
+
+              # Wait for outbound HTTPS before the first dnf. With EgressMode=nat-instance
+              # the NAT host and the private route are not ordered before this host (a
+              # DependsOn on a conditional resource is rejected), so a fresh create can
+              # boot here first. Bounded: about 10 minutes, then carry on so a real
+              # outage still fails below exactly as before.
+              egress_ok=0
+              for _ in $(seq 1 60); do
+                if curl -fsS --max-time 5 -o /dev/null https://sts.amazonaws.com; then
+                  egress_ok=1
+                  break
+                fi
+                sleep 10
+              done
+              [ "$egress_ok" = "1" ] || echo "WARNING: no outbound HTTPS after about 10 minutes, continuing"
 
               MOUNT=/mnt/crewhome
               SENTINEL="$MOUNT/.crew-data-home"
