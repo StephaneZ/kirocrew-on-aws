@@ -277,6 +277,14 @@ step "Template validation"
 cfn-lint "$TEMPLATE" --non-zero-exit-code error || die "cfn-lint reported errors"
 ok "cfn-lint clean (warnings above, if any, are non-blocking)"
 
+# EC2 rejects user data over 16384 bytes after Fn::Sub expansion, and neither
+# cfn-lint nor validate-template checks it: the failure arrives mid-update and
+# rolls the stack back. Render it here and stop well short of the limit.
+python3 "$(dirname "$0")/render-userdata.py" --template "$TEMPLATE" --params "$PARAMS" \
+  --stack "$STACK" --limit 15000 \
+  || die "UserData over 15000 bytes rendered (EC2 limit 16384); run scripts/render-userdata.py --blocks"
+ok "UserData size within the guard"
+
 if command -v cfn-guard >/dev/null && [[ -d infra/guard-rules ]]; then
   cfn-guard validate --data "$TEMPLATE" --rules infra/guard-rules || die "cfn-guard reported violations"
   ok "cfn-guard clean"

@@ -1285,22 +1285,176 @@ Resources:
               - {Key: Project, Value: kirocrew-on-aws}
               - {Key: Owner, Value: !Ref OwnerTag}
               - {Key: auto-delete, Value: 'no'}
+        # UserData notes. EC2 refuses user data over 16384 bytes AFTER Fn::Sub
+        # expansion (InvalidUserData.Malformed, and cfn-lint does not check it), so the
+        # comments for the script below live HERE and not inside it: every byte in the
+        # literal block ships to the host. Each note names the line it sat before. Keep
+        # new notes here. scripts/render-userdata.py measures the rendered size and
+        # scripts/deploy.sh fails above 15000 bytes. If real code ever outgrows that,
+        # move the scripts to AWS::CloudFormation::Init (needs cloudformation:
+        # DescribeStackResource on the instance role) instead of raising the guard.
+        # --- before: echo "crew-generation=2"
+        # generation marker: bumping this forces a launch-template version and
+        # therefore an instance replacement, which is how the rebuild drill is run
+        # without a destructive terminate call. See docs/storage-verification.md.
+        # --- before: egress_ok=0
+        # Wait for outbound HTTPS before the first dnf. With EgressMode=nat-instance
+        # the NAT host and the private route are not ordered before this host (a
+        # DependsOn on a conditional resource is rejected), so a fresh create can
+        # boot here first. Bounded: about 10 minutes, then carry on so a real
+        # outage still fails below exactly as before.
+        # --- before: need_installer=0
+        # S3 Files needs amazon-efs-utils >= 3.0.0; that is the version which
+        # first ships mount.s3files. The distro package may lag, so verify and
+        # fall back to the upstream installer rather than discovering a missing
+        # mount helper later.
+        # --- before: mkdir -p "$MOUNT"
+        # ---------------------------------------------------------- 1. mount
+        # Fails CLOSED. If this unit does not succeed the Gateway never starts,
+        # because a Crew that finds an empty directory silently initialises a
+        # fresh data home on the root volume - no memory, and new state
+        # accumulating somewhere that is never backed up.
+        # --- before: if [ ! -f "\$SENTINEL" ]; then
+        # Distinguish a legitimate first boot from a broken or partial mount.
+        # --- before: mkdir -p "\$MOUNT/xdg-data"
+        # kiro-cli's credential store lives OUTSIDE the data home on purpose.
+        # Crew hides its own data home from the sandboxed CLI it probes and
+        # from ACP agent sessions. Because this deployment sets
+        # KIROCREW_HOME to the whole home directory, a credential store at
+        # the default ~/.local/share/kiro-cli would be hidden too - the CLI
+        # then cannot see its own login, so `whoami` reports "Not logged in"
+        # and both the setup gate and every agent turn fail while an
+        # unsandboxed `kiro-cli whoami` succeeds. Same storage, different
+        # container path, so the hide does not cover it.
+        # --- before: cat >/etc/systemd/system/crew-secrets.service <<'UNIT'
+        # -------------------------------------------------------- 2. secrets
+        # --- before: if v=\$(aws secretsmanager get-secret-value --region ${AWS::Region} \
+        # Channel credentials are handed to the container, whose entrypoint moves
+        # them into the data home .env at mode 600 and clears them from the
+        # long-lived process environment.
+        # --- before: printf '%s' "\$v" | python3 -c "import json,sys;d=json.load(sys.stdin)
+          # Single-line python on purpose: a multi-line -c body inside a heredoc
+          # inherits the heredoc's indentation and dies with IndentationError.
+        # --- before: SECCOMP=/etc/crew/kirocrew-seccomp.json
+        # ------------------------------------------------- 2b. sandbox profile
+        # Crew isolates each agent subprocess in a user namespace, which needs
+        # unshare(CLONE_NEWUSER). Docker's DEFAULT seccomp profile denies that
+        # with EPERM, so without this the Gateway serves the dashboard happily
+        # and then refuses every agent turn with SandboxUnavailableError - a
+        # failure that looks like a Crew bug and is actually container policy.
+        #
+        # Upstream ships a profile that is the Docker default plus
+        # unconditional unshare/clone/mount/setns allows. It keeps
+        # defaultAction SCMP_ACT_ERRNO, so it is materially narrower than
+        # seccomp=unconfined. We deliberately do NOT set
+        # KIROCREW_ALLOW_UNSANDBOXED or sandbox_allow_unsandboxed_exec: this
+        # host holds an IAM role with data access, so the container must not be
+        # the only boundary around agent-authored code.
+        #
+        # Pinned by SHA256 and fails CLOSED, because this is a security control
+        # arriving over the network. Boot already needs the internet to pull the
+        # image from ghcr.io, so this adds no new class of dependency - but a
+        # zero-egress deployment must stage this file itself.
+        # --- before: cat >/usr/local/bin/crew-seed.sh <<'SCRIPT'
+        # ------------------------------------------------- 2b. seed link-less state
+        # S3 Files answers link(2) with EMLINK (errno 31, and 524 for NFS-style
+        # ENOTSUPP). Crew publishes some files by hard link and only treats
+        # EPERM, 95 and ENOSYS as "this filesystem has no hard links", so here:
+        #   (a) token_signing.key is never persisted. Every restart signs with a
+        #       fresh in-memory key and everyone sees "Session expired".
+        #   (b) the empty governance ceilings (cloud_launch_state.json and the
+        #       rest of the list below) cannot be linked in, so every sandboxed
+        #       spawn is refused ("REFUSING to launch"). The kirocrew-* MCP
+        #       servers then fail their probes and are quarantined, and the
+        #       built-in app adoption fails.
+        # Plain write plus rename works on this mount, so the host does it before
+        # the container starts. Crew reads an existing file and never links.
+        # Existing files are never touched (mv -n). Nothing here edits a file
+        # that exists, so a restored data home keeps its own state.
+        #
+        # The leaf list mirrors sandbox_precreate._CREW_PRECREATE_READONLY_FILE_LEAVES
+        # in Kiro Crew 0.14.2 (24 names). The md-notebook files mirror
+        # _MD_NOTEBOOK_PRECREATE_CONTENT (pat 0 bytes, vaults.json "[]\n",
+        # settings.json "{}\n") and live_target.json mirrors
+        # _LIVE_TARGET_PRECREATE_CONTENT (b'{\n  "checkout": null\n}\n', 23 bytes).
+        # Crew refuses the spawn when these are absent and its link fails, and it
+        # wants link count 1. Re-check it whenever ContainerImageDigest
+        # changes: a leaf missing from this list is refused at the first sandboxed
+        # spawn, one name at a time. config.json, agent_model_state.json and its
+        # .lock are on the list for a fresh data home; on an existing one they are
+        # present and skipped. Upstream fix: treat errno 31 and 524 as "no hard
+        # links" in owner_only_files._LINK_UNSUPPORTED_ERRNOS, then none of this
+        # is needed.
+        #
+        # Run as ExecStartPre WITHOUT a leading '-', like the seccomp test below:
+        # starting the gateway on an unseeded data home gives a half-working
+        # crew that looks healthy (kirocrew doctor stays green on both faults),
+        # so a seed that cannot run must stop the start. It refuses when the data
+        # home is not mounted, so it cannot seed the root volume under the mount.
+        # systemd retries every 10 s (Restart=always), so a slow mount heals.
+        # No dollar-brace in this script: this block goes through Fn::Sub.
+        # --- before: publish() {
+        # publish TARGET: move the staged file into place, never overwriting.
+        # --- before: mk() {
+        # Dirs for the md-notebook and live-target mask targets (mkdir only if absent).
+        # mk REL MODE; seed REL FORMAT (same rules as the leaves, any content).
+        # --- before: cat >/usr/local/bin/crew-config.sh <<'SCRIPT'
+        # ------------------------------------------------- 2c. dashboard.url
+        # Crew builds the mobile link and the session-link URL from dashboard.url.
+        # Unset, the session link names http://localhost:5476 and
+        # /api/auth/mobile-link answers 409 external_origin_unavailable. The key
+        # lives only in config.json (no environment override) and Crew's own
+        # write-back fails on this mount (errno 524), so the host merges it in
+        # before each start, with Crew's own setter in a one-shot container (same
+        # image digest, mount and KIROCREW_HOME as the gateway). The setter writes
+        # config.json and Crew's endorsed copy of it together, so the change is
+        # never held as "edited outside Kiro Crew". Never edit config.json by
+        # hand here: on a sealed data home that is held until the owner clicks
+        # Apply (Settings > Security). The same rule makes this script fail, not
+        # force, when a held edit is already pending: the owner must Apply or
+        # discard it first. Failing costs only the link, because the unit line
+        # below starts with '-'.
+        # Front-door mode only: in ssm-only mode DashboardUrl is empty and the
+        # script does nothing. It runs only when the data home is mounted, so it
+        # cannot seed a config.json that the real mount would hide.
+        # Left out of the one-shot on purpose: ports, log driver, channels.env
+        # and the xdg-data mount, none of which the setter reads.
+        # --- before: cur=$(kirocrew_run config get dashboard.url 2>/dev/null | tr -d '"[:sp
+        # Quotes and blanks are stripped so the compare does not depend on how
+        # 'config get' prints a string.
+        # --- before: cat >/etc/systemd/system/crew-gateway.service <<UNIT
+        # -------------------------------------------------------- 3. gateway
+        # --- before: TimeoutStartSec=900
+        # crew-config.sh runs a container before the gateway, so the first boot
+        # pulls the image inside the pre-start phase. systemd's default 90 s
+        # start timeout is too short for that on a slow egress path.
+        # --- before: cat >/usr/local/bin/kirocrew <<'SHIM'
+        # ------------------------------------------------- 3b. host launcher
+        # kirocrew only exists INSIDE the container. A shim on the host lets an
+        # SSM session, or Remote Crew running 'kirocrew ...' over SSM
+        # SendCommand (root, no tty), reach it. Environment (KIROCREW_HOME,
+        # XDG_DATA_HOME) comes from the running container. No braces in the
+        # script: this block goes through Fn::Sub, which reads dollar-brace.
+        # --- before: set -u
+        # Run kirocrew inside the 'crew' container. A tty is allocated only when
+        # stdin and stdout both are one, so piped and SSM-run calls stay clean.
+        # --- before: cat >/usr/local/bin/crew-health.sh <<SCRIPT
+        # --------------------------------------------------------- 4. health
+        # --- before: aws s3api head-bucket --region ${AWS::Region} --bucket "\$BUCKET" >/de
+        # Direct test of what actually matters: can THIS instance's role reach
+        # the state bucket. Published with NO dimensions on purpose. The mount
+        # client's own S3BucketAccessible carries an InstanceId dimension,
+        # which cannot be alarmed on under an Auto Scaling group: a pinned id
+        # goes stale on every self-heal, and CloudWatch rejects a SEARCH
+        # expression outright ("SEARCH is not supported on Metric Alarms").
         UserData:
           Fn::Base64: !Sub
             - |
               #!/bin/bash
               set -euxo pipefail
               exec > >(tee /var/log/crew-bootstrap.log|logger -t crew -s 2>/dev/console) 2>&1
-              # generation marker: bumping this forces a launch-template version and
-              # therefore an instance replacement, which is how the rebuild drill is run
-              # without a destructive terminate call. See docs/storage-verification.md.
               echo "crew-generation=2"
 
-              # Wait for outbound HTTPS before the first dnf. With EgressMode=nat-instance
-              # the NAT host and the private route are not ordered before this host (a
-              # DependsOn on a conditional resource is rejected), so a fresh create can
-              # boot here first. Bounded: about 10 minutes, then carry on so a real
-              # outage still fails below exactly as before.
               egress_ok=0
               for _ in $(seq 1 60); do
                 if curl -fsS --max-time 5 -o /dev/null https://sts.amazonaws.com; then
@@ -1318,10 +1472,6 @@ Resources:
               dnf -y install docker amazon-efs-utils || dnf -y install docker
               systemctl enable --now docker
 
-              # S3 Files needs amazon-efs-utils >= 3.0.0; that is the version which
-              # first ships mount.s3files. The distro package may lag, so verify and
-              # fall back to the upstream installer rather than discovering a missing
-              # mount helper later.
               need_installer=0
               command -v mount.s3files >/dev/null 2>&1 || need_installer=1
               if [ "$need_installer" = "0" ]; then
@@ -1335,11 +1485,6 @@ Resources:
               fi
               command -v mount.s3files >/dev/null || { echo "FATAL: mount.s3files still absent"; exit 1; }
 
-              # ---------------------------------------------------------- 1. mount
-              # Fails CLOSED. If this unit does not succeed the Gateway never starts,
-              # because a Crew that finds an empty directory silently initialises a
-              # fresh data home on the root volume - no memory, and new state
-              # accumulating somewhere that is never backed up.
               mkdir -p "$MOUNT"
               cat >/etc/systemd/system/crew-mount.service <<'UNIT'
               [Unit]
@@ -1367,7 +1512,6 @@ Resources:
               mountpoint -q "\$MOUNT" || mount -t s3files -o tls,accesspoint="\$AP" "\$FS" "\$MOUNT"
               mountpoint -q "\$MOUNT" || { echo "mount did not establish"; exit 1; }
 
-              # Distinguish a legitimate first boot from a broken or partial mount.
               if [ ! -f "\$SENTINEL" ]; then
                 if [ -z "\$(ls -A "\$MOUNT" 2>/dev/null)" ]; then
                   echo "empty data home: first boot, seeding sentinel"
@@ -1377,21 +1521,11 @@ Resources:
                   exit 1
                 fi
               fi
-              # kiro-cli's credential store lives OUTSIDE the data home on purpose.
-              # Crew hides its own data home from the sandboxed CLI it probes and
-              # from ACP agent sessions. Because this deployment sets
-              # KIROCREW_HOME to the whole home directory, a credential store at
-              # the default ~/.local/share/kiro-cli would be hidden too - the CLI
-              # then cannot see its own login, so `whoami` reports "Not logged in"
-              # and both the setup gate and every agent turn fail while an
-              # unsandboxed `kiro-cli whoami` succeeds. Same storage, different
-              # container path, so the hide does not cover it.
               mkdir -p "\$MOUNT/xdg-data"
               echo "data home ready"
               SCRIPT
               chmod +x /usr/local/bin/crew-mount.sh
 
-              # -------------------------------------------------------- 2. secrets
               cat >/etc/systemd/system/crew-secrets.service <<'UNIT'
               [Unit]
               Description=Materialise Crew credentials from Secrets Manager
@@ -1412,13 +1546,8 @@ Resources:
               ENVFILE=/etc/crew/channels.env
               mkdir -p /etc/crew
               : > "\$ENVFILE"
-              # Channel credentials are handed to the container, whose entrypoint moves
-              # them into the data home .env at mode 600 and clears them from the
-              # long-lived process environment.
               if v=\$(aws secretsmanager get-secret-value --region ${AWS::Region} \
                        --secret-id ${ChannelSecret} --query SecretString --output text 2>/dev/null); then
-                # Single-line python on purpose: a multi-line -c body inside a heredoc
-                # inherits the heredoc's indentation and dies with IndentationError.
                 printf '%s' "\$v" | python3 -c "import json,sys;d=json.load(sys.stdin);print('\n'.join(f'{k}={v}' for k,v in d.items()))" >> "\$ENVFILE" 2>/dev/null || true
               fi
               chmod 600 "\$ENVFILE"
@@ -1426,25 +1555,6 @@ Resources:
               SCRIPT
               chmod +x /usr/local/bin/crew-secrets.sh
 
-              # ------------------------------------------------- 2b. sandbox profile
-              # Crew isolates each agent subprocess in a user namespace, which needs
-              # unshare(CLONE_NEWUSER). Docker's DEFAULT seccomp profile denies that
-              # with EPERM, so without this the Gateway serves the dashboard happily
-              # and then refuses every agent turn with SandboxUnavailableError - a
-              # failure that looks like a Crew bug and is actually container policy.
-              #
-              # Upstream ships a profile that is the Docker default plus
-              # unconditional unshare/clone/mount/setns allows. It keeps
-              # defaultAction SCMP_ACT_ERRNO, so it is materially narrower than
-              # seccomp=unconfined. We deliberately do NOT set
-              # KIROCREW_ALLOW_UNSANDBOXED or sandbox_allow_unsandboxed_exec: this
-              # host holds an IAM role with data access, so the container must not be
-              # the only boundary around agent-authored code.
-              #
-              # Pinned by SHA256 and fails CLOSED, because this is a security control
-              # arriving over the network. Boot already needs the internet to pull the
-              # image from ghcr.io, so this adds no new class of dependency - but a
-              # zero-egress deployment must stage this file itself.
               SECCOMP=/etc/crew/kirocrew-seccomp.json
               mkdir -p /etc/crew
               for attempt in 1 2 3 4 5; do
@@ -1462,43 +1572,6 @@ Resources:
               fi
               echo "seccomp profile verified: $got"
 
-              # ------------------------------------------------- 2b. seed link-less state
-              # S3 Files answers link(2) with EMLINK (errno 31, and 524 for NFS-style
-              # ENOTSUPP). Crew publishes some files by hard link and only treats
-              # EPERM, 95 and ENOSYS as "this filesystem has no hard links", so here:
-              #   (a) token_signing.key is never persisted. Every restart signs with a
-              #       fresh in-memory key and everyone sees "Session expired".
-              #   (b) the empty governance ceilings (cloud_launch_state.json and the
-              #       rest of the list below) cannot be linked in, so every sandboxed
-              #       spawn is refused ("REFUSING to launch"). The kirocrew-* MCP
-              #       servers then fail their probes and are quarantined, and the
-              #       built-in app adoption fails.
-              # Plain write plus rename works on this mount, so the host does it before
-              # the container starts. Crew reads an existing file and never links.
-              # Existing files are never touched (mv -n). Nothing here edits a file
-              # that exists, so a restored data home keeps its own state.
-              #
-              # The leaf list mirrors sandbox_precreate._CREW_PRECREATE_READONLY_FILE_LEAVES
-              # in Kiro Crew 0.14.2 (24 names). The md-notebook files mirror
-              # _MD_NOTEBOOK_PRECREATE_CONTENT (pat 0 bytes, vaults.json "[]\n",
-              # settings.json "{}\n") and live_target.json mirrors
-              # _LIVE_TARGET_PRECREATE_CONTENT (b'{\n  "checkout": null\n}\n', 23 bytes).
-              # Crew refuses the spawn when these are absent and its link fails, and it
-              # wants link count 1. Re-check it whenever ContainerImageDigest
-              # changes: a leaf missing from this list is refused at the first sandboxed
-              # spawn, one name at a time. config.json, agent_model_state.json and its
-              # .lock are on the list for a fresh data home; on an existing one they are
-              # present and skipped. Upstream fix: treat errno 31 and 524 as "no hard
-              # links" in owner_only_files._LINK_UNSUPPORTED_ERRNOS, then none of this
-              # is needed.
-              #
-              # Run as ExecStartPre WITHOUT a leading '-', like the seccomp test below:
-              # starting the gateway on an unseeded data home gives a half-working
-              # crew that looks healthy (kirocrew doctor stays green on both faults),
-              # so a seed that cannot run must stop the start. It refuses when the data
-              # home is not mounted, so it cannot seed the root volume under the mount.
-              # systemd retries every 10 s (Restart=always), so a slow mount heals.
-              # No dollar-brace in this script: this block goes through Fn::Sub.
               cat >/usr/local/bin/crew-seed.sh <<'SCRIPT'
               #!/bin/bash
               set -eu
@@ -1511,7 +1584,6 @@ Resources:
               TMP="$STAGE/.seed.$$"
               trap 'rm -f "$TMP"' EXIT
 
-              # publish TARGET: move the staged file into place, never overwriting.
               publish() {
                 chmod 0600 "$TMP"
                 if [ -e "$REF" ]; then chown --reference="$REF" "$TMP" 2>/dev/null || true; fi
@@ -1548,8 +1620,6 @@ Resources:
                 echo "seeded $leaf"
               done
 
-              # Dirs for the md-notebook and live-target mask targets (mkdir only if absent).
-              # mk REL MODE; seed REL FORMAT (same rules as the leaves, any content).
               mk() {
                 [ -d "$MOUNT/$1" ] && return 0
                 mkdir -m "$2" "$MOUNT/$1"
@@ -1575,26 +1645,6 @@ Resources:
               SCRIPT
               chmod +x /usr/local/bin/crew-seed.sh
 
-              # ------------------------------------------------- 2c. dashboard.url
-              # Crew builds the mobile link and the session-link URL from dashboard.url.
-              # Unset, the session link names http://localhost:5476 and
-              # /api/auth/mobile-link answers 409 external_origin_unavailable. The key
-              # lives only in config.json (no environment override) and Crew's own
-              # write-back fails on this mount (errno 524), so the host merges it in
-              # before each start, with Crew's own setter in a one-shot container (same
-              # image digest, mount and KIROCREW_HOME as the gateway). The setter writes
-              # config.json and Crew's endorsed copy of it together, so the change is
-              # never held as "edited outside Kiro Crew". Never edit config.json by
-              # hand here: on a sealed data home that is held until the owner clicks
-              # Apply (Settings > Security). The same rule makes this script fail, not
-              # force, when a held edit is already pending: the owner must Apply or
-              # discard it first. Failing costs only the link, because the unit line
-              # below starts with '-'.
-              # Front-door mode only: in ssm-only mode DashboardUrl is empty and the
-              # script does nothing. It runs only when the data home is mounted, so it
-              # cannot seed a config.json that the real mount would hide.
-              # Left out of the one-shot on purpose: ports, log driver, channels.env
-              # and the xdg-data mount, none of which the setter reads.
               cat >/usr/local/bin/crew-config.sh <<'SCRIPT'
               #!/bin/bash
               set -euo pipefail
@@ -1609,8 +1659,6 @@ Resources:
                   -e KIROCREW_HOME=/home/kirocrew \
                   ghcr.io/kirodotdev/kirocrew@${ContainerImageDigest} "$@"
               }
-              # Quotes and blanks are stripped so the compare does not depend on how
-              # 'config get' prints a string.
               cur=$(kirocrew_run config get dashboard.url 2>/dev/null | tr -d '"[:space:]' || true)
               if [ "$cur" = "$URL" ]; then
                 echo "dashboard.url already $URL"
@@ -1621,7 +1669,6 @@ Resources:
               SCRIPT
               chmod +x /usr/local/bin/crew-config.sh
 
-              # -------------------------------------------------------- 3. gateway
               cat >/etc/systemd/system/crew-gateway.service <<UNIT
               [Unit]
               Description=Kiro Crew Gateway
@@ -1630,9 +1677,6 @@ Resources:
               [Service]
               Restart=always
               RestartSec=10
-              # crew-config.sh runs a container before the gateway, so the first boot
-              # pulls the image inside the pre-start phase. systemd's default 90 s
-              # start timeout is too short for that on a slow egress path.
               TimeoutStartSec=900
               ExecStartPre=-/usr/bin/docker rm -f crew
               ExecStartPre=/usr/local/bin/crew-seed.sh
@@ -1657,16 +1701,8 @@ Resources:
               WantedBy=multi-user.target
               UNIT
 
-              # ------------------------------------------------- 3b. host launcher
-              # kirocrew only exists INSIDE the container. A shim on the host lets an
-              # SSM session, or Remote Crew running 'kirocrew ...' over SSM
-              # SendCommand (root, no tty), reach it. Environment (KIROCREW_HOME,
-              # XDG_DATA_HOME) comes from the running container. No braces in the
-              # script: this block goes through Fn::Sub, which reads dollar-brace.
               cat >/usr/local/bin/kirocrew <<'SHIM'
               #!/bin/bash
-              # Run kirocrew inside the 'crew' container. A tty is allocated only when
-              # stdin and stdout both are one, so piped and SSM-run calls stay clean.
               set -u
               SUDO=""
               [ "$(id -u)" -eq 0 ] || SUDO="sudo -n"
@@ -1676,7 +1712,6 @@ Resources:
               SHIM
               chmod 0755 /usr/local/bin/kirocrew
 
-              # --------------------------------------------------------- 4. health
               cat >/usr/local/bin/crew-health.sh <<SCRIPT
               #!/bin/bash
               set -uo pipefail
@@ -1685,12 +1720,6 @@ Resources:
               healthy=0; readable=0; bucket=0
               curl -fsS --max-time 5 http://127.0.0.1:5476/api/health >/dev/null 2>&1 && healthy=1
               [ -f "$SENTINEL" ] && readable=1
-              # Direct test of what actually matters: can THIS instance's role reach
-              # the state bucket. Published with NO dimensions on purpose. The mount
-              # client's own S3BucketAccessible carries an InstanceId dimension,
-              # which cannot be alarmed on under an Auto Scaling group: a pinned id
-              # goes stale on every self-heal, and CloudWatch rejects a SEARCH
-              # expression outright ("SEARCH is not supported on Metric Alarms").
               aws s3api head-bucket --region ${AWS::Region} --bucket "\$BUCKET" >/dev/null 2>&1 && bucket=1
               aws cloudwatch put-metric-data --region ${AWS::Region} --namespace "\$NS" \
                 --metric-data "MetricName=GatewayHealthy,Value=\$healthy,Unit=None" \

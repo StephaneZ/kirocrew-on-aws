@@ -370,6 +370,22 @@ in to Crew. Mint one token per person, with the browser already open at the toke
 `owner_only_files._LINK_UNSUPPORTED_ERRNOS`, and make `kirocrew doctor` say when the Gateway runs
 on an ephemeral signing key. Then this section and `crew-seed.sh` can go.
 
+## UserData size limit (16384 bytes)
+
+EC2 refuses launch-template user data over 16384 raw bytes, counted after `Fn::Sub` expands it
+(`InvalidUserData.Malformed`). `cfn-lint` and `validate-template` do not check it, so the update
+only fails midway and rolls back. The boot script is about 9900 bytes with the live parameters.
+
+- Check it: `python3 scripts/render-userdata.py --params <params.json> --stack <name> --blocks`
+  (needs PyYAML). It prints the size and the biggest blocks. `scripts/deploy.sh` runs it and stops
+  above 15000 bytes. Run it before you build a change set by hand too.
+- The comments for the boot script live above `UserData:` in `infra/kirocrew.yaml`, outside the
+  literal block, because every byte inside it ships to the host. Add new notes there.
+- If real code outgrows 15000, move the scripts into `AWS::CloudFormation::Init` on the launch
+  template and keep a short UserData that runs `cfn-init`. That needs `aws-cfn-bootstrap` on the
+  host and `cloudformation:DescribeStackResource` on the instance role, scoped to this stack.
+  Do not raise the guard.
+
 ## Self-healing: the Auto Scaling group
 
 Compute is a single-instance Auto Scaling group, not a standalone instance. It exists **only**
