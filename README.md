@@ -243,7 +243,7 @@ and the template object uploaded before validation runs.
 | `NetworkMode` | `existing` | `existing` reuses your VPC and NAT, usually at no extra cost |
 | `VpcId`, `PrivateSubnetIds` | — | Required when `NetworkMode=existing`. Two private subnets in distinct AZs |
 | `VpcCidr` | `10.20.0.0/16` | Only used when `NetworkMode=create` |
-| `EgressMode` | `nat-instance` | Only used when `NetworkMode=create`. `nat-instance` is roughly a tenth the cost of `nat-gateway` |
+| `EgressMode` | `nat-instance` | Only used when `NetworkMode=create`. `nat-instance` is roughly a quarter to a fifth the cost of `nat-gateway` (about $9-10/month against $33+, approximate). It is a single instance in a single AZ with no self-healing |
 | `DomainName`, `HostedZoneId` | — | Required when `AccessMode=front-door` |
 | `CertificateArn` | — | One ACM cert in us-east-1 covering `DomainName`; serves CloudFront **and** the ALB |
 | `InstanceType` | `r8g.large` | Graviton4, 2 vCPU / 16 GiB, ~$86/mo. Subagent concurrency scales with **memory**, so `r8g.xlarge` is the lever for wider fan-out |
@@ -298,8 +298,8 @@ KIROCREW_ACCEPT_SHARED_VPC=1 scripts/deploy.sh --params infra/params.json
 ```
 
 If the VPC already hosts another agentic system with its own IAM roles, consider
-`NetworkMode=create` with `EgressMode=nat-instance` instead: a dedicated network for a few dollars a
-month.
+`NetworkMode=create` with `EgressMode=nat-instance` instead: a dedicated network for about $9-10 a
+month (a single NAT instance in one AZ, with no self-healing).
 
 ## Sign-in: Cognito or OIDC
 
@@ -345,7 +345,8 @@ still created and simply unused in this mode (see [Switching an existing stack](
    Put the returned `ARN` in `OidcClientSecretArn`. The deploying role needs
    `secretsmanager:GetSecretValue` on it, because CloudFormation resolves it at deploy time.
    The listener only re-reads the secret when its properties change, so rotating the value in place is
-   not picked up. **To rotate: create a new secret (new ARN) and update the stack with that ARN.**
+   not picked up until a listener property changes, and sign-in then breaks without warning once the
+   IdP expires the old secret. **To rotate: create a new secret (new ARN) and update the stack with that ARN.**
 6. **Read the discovery document** at `https://<idp-host>/.well-known/openid-configuration` and copy four
    values into the stack parameters. Set `OidcClientId` to the client id and `OidcClientSecretArn` to the
    ARN from step 5.
@@ -523,7 +524,7 @@ Not priced against the calculator; these are magnitudes.
 | Configuration | Rough monthly |
 |---|---|
 | `ssm-only` + `NetworkMode=existing` | An instance and a bucket. The cheapest useful shape |
-| `ssm-only` + `NetworkMode=create` + `nat-instance` | Above, plus a few dollars |
+| `ssm-only` + `NetworkMode=create` + `nat-instance` | Above, plus about $9-10 (small instance and public IPv4; single AZ, no self-healing) |
 | `front-door` + `NetworkMode=create` + `nat-gateway` | Above, plus roughly $32 NAT and $16–22 ALB |
 
 The instance dominates in every case (~$86/mo for `r8g.large`), and a Savings Plan is the main lever

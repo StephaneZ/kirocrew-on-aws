@@ -48,7 +48,7 @@
     {
       "ParameterKey": "EgressMode",
       "ParameterValue": "nat-instance",
-      "_comment": "Only used when NetworkMode=create. nat-instance is roughly a tenth the cost of nat-gateway and becomes infrastructure you operate."
+      "_comment": "Only used when NetworkMode=create. nat-instance is roughly a quarter to a fifth the cost of nat-gateway (about $9-10/month against $33+, approximate) but is a single instance in one AZ with no self-healing, and becomes infrastructure you operate."
     },
     {
       "ParameterKey": "InstanceType",
@@ -58,7 +58,7 @@
     {
       "ParameterKey": "ContainerImageDigest",
       "ParameterValue": "sha256:7ba965385c0d7b060b3d9342ca3265911a9f9f9a24d5e71361122bfeb7ccdc6a",
-      "_comment": "Multi-arch index digest of ghcr.io/kirodotdev/kirocrew:stable resolved 2026-08-14. Re-resolve and re-verify with scripts/verify-image.sh before deploying; do not assume this digest is current."
+      "_comment": "Multi-arch index digest of ghcr.io/kirodotdev/kirocrew tag 0.14.2, resolved 2026-12-04 and checked with scripts/verify-image.sh. Re-resolve and re-verify with scripts/verify-image.sh before deploying; do not assume this digest is current."
     },
     {
       "ParameterKey": "LogRetentionDays",

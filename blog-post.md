@@ -330,7 +330,7 @@ Magnitudes rather than calculator output:
 | Configuration | Rough monthly |
 |---|---|
 | `ssm-only` + existing VPC | An instance and a bucket. The cheapest useful shape |
-| `ssm-only` + created VPC + NAT instance | Above, plus a few dollars |
+| `ssm-only` + created VPC + NAT instance | Above, plus about $9-10 (single AZ, no self-healing) |
 | `front-door` + created VPC + NAT gateway | Above, plus roughly $32 NAT and $16–22 ALB |
 
 The instance dominates in every case, around $86/month for `r8g.large`, so a Savings Plan is the main

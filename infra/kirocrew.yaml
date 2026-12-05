@@ -204,7 +204,10 @@ Parameters:
     Default: nat-instance
     Description: >-
       Egress path for the created VPC. Ignored when NetworkMode is existing.
-      nat-gateway is simplest; nat-instance is roughly a tenth of the cost and
+      nat-gateway is simplest. nat-instance costs roughly a quarter to a fifth
+      as much (about $9-10/month: a small instance plus a public IPv4 address,
+      against $33 or more for a NAT gateway; approximate, not priced against the
+      calculator) but is one instance in one AZ with no self-healing, and
       becomes infrastructure you operate.
 
   InstanceType:
