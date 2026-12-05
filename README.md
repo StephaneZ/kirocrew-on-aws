@@ -263,6 +263,8 @@ and the template object uploaded before validation runs.
 
 Neither can be automated, and the deployment is not usable until both are done.
 
+People other than the deployer need SSM permissions to reach the host: see [infra/user-access-policy.md](infra/user-access-policy.md) for a least-privilege policy.
+
 **1. Confirm the SNS subscription email.** AWS sends it to `NotificationEmail`; until you click it,
 no alarm can reach you.
 
