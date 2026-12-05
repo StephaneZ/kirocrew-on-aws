@@ -161,6 +161,7 @@ is not verified here; `deploy.sh` checks that the API answers.
 | `cfn-lint` | `pip install cfn-lint`. `scripts/deploy.sh` refuses to run without it. |
 | Python 3 | Used by the scripts for JSON and CIDR arithmetic. |
 | `gh`, authenticated | Only for `scripts/verify-image.sh`. Docker is **not** required. |
+| Auto Scaling service-linked role | `AWSServiceRoleForAutoScaling` must exist in the account (it does once anything has used Auto Scaling). `deploy.sh` checks and prints the fix: `aws iam create-service-linked-role --aws-service-name autoscaling.amazonaws.com`. |
 | Credentials that can create IAM roles | The stack creates two IAM roles, two KMS keys, Cognito, CloudFront and WAF. A read-only or narrowly-scoped role will fail partway through and roll back. |
 
 An S3 staging bucket is not something you provide. The template is 77 KB, past CloudFormation's

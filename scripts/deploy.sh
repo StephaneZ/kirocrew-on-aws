@@ -52,6 +52,14 @@ CALLER=$("${AWS[@]}" sts get-caller-identity --output json) || die "no usable AW
 ACCOUNT=$(python3 -c "import json,sys;print(json.load(sys.stdin)['Account'])" <<<"$CALLER")
 ok "account $ACCOUNT in $REGION"
 
+# The state-bucket KMS key policy names the Auto Scaling service-linked role as a
+# principal. If the account has never used Auto Scaling the role does not exist,
+# and the stack rolls back about three minutes in with "invalid principals".
+# Read-only check; the script does not create account-level roles.
+"${AWS[@]}" iam get-role --role-name AWSServiceRoleForAutoScaling >/dev/null 2>&1 \
+  || die "service-linked role AWSServiceRoleForAutoScaling is missing in account $ACCOUNT. The state-bucket KMS policy names it as a principal, so the stack would roll back with 'invalid principals'. Create it once, then re-run: aws iam create-service-linked-role --aws-service-name autoscaling.amazonaws.com"
+ok "Auto Scaling service-linked role exists"
+
 pval() {  # read one parameter value out of the params file
   python3 - "$PARAMS" "$1" <<'PY'
 import json,sys
