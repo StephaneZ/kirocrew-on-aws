@@ -128,6 +128,11 @@
       "ParameterKey": "KiroSsoRegion",
       "ParameterValue": "",
       "_comment": "Optional. AWS region of that portal, e.g. us-east-1. Used only together with KiroSsoStartUrl. Empty = unchanged."
+    },
+    {
+      "ParameterKey": "ExtraNpmPackages",
+      "ParameterValue": "",
+      "_comment": "Optional, any AccessMode. npm packages the host installs into the data home before the gateway starts (the ACP adapters of the coding agents). Empty = nothing is installed and nothing depends on node or npm. Example, with your own pins: @agentclientprotocol/claude-agent-acp@<version>,@agentclientprotocol/codex-acp@<version>,@github/copilot@1.0.100 (1.0.100 is the copilot version Kiro Crew 0.14.2 verifies; on 2026-12-05 the npm registry's latest were claude-agent-acp 0.114.0, codex-acp 2.13.0, copilot 1.0.121, read with `npm view <pkg> version`). Pin every entry and review it: npm packages run install scripts. When set, the crew image MUST contain node and npm or the host does not start the gateway; scripts/deploy.sh checks the image first. Changing it rolls the host (UserData changes); on a live host see runbook.md, Pre-installing agent CLIs."
     }
   ]
 }

@@ -239,6 +239,64 @@ Or, while the Gateway runs: `sudo docker exec crew kirocrew config set agent.kas
 edit blocks `config set`, as for `dashboard.url` above. Check the last run with
 `sudo journalctl -u crew-gateway.service | grep -i kas_sso`.
 
+### Pre-installing agent CLIs
+
+The gateway runs inside the container, so `npm i -g` on the host does nothing for it. `ExtraNpmPackages` puts
+npm packages on the data home (`/mnt/crewhome/.npm-packages`, seen by the container as
+`/home/kirocrew/.npm-packages`). Crew searches `~/.npm-packages/bin` on its own, so the adapters are found without
+a PATH change. Empty (the default) does nothing and depends on nothing.
+
+**How it runs.** The parameter is written to `/etc/crew/crew.env` (mode 0600) as `CREW_NPM_PACKAGES`. `crew-npm.sh`
+reads that variable from its environment first, the file second. The gateway unit calls it twice:
+
+| Unit line | What it does | If it fails |
+|---|---|---|
+| `ExecStartPre=/usr/local/bin/crew-npm.sh check` | List non-empty only: runs `node`/`npm` in the crew image | **Gateway does not start** |
+| `ExecStartPre=-/usr/local/bin/crew-npm.sh` | Installs when the marker differs | Logged, gateway starts |
+
+**Set it on a live host without a stack update** (a stack update that changes the value also rolls the host):
+
+```
+sudo sh -c 'printf "CREW_NPM_PACKAGES=%s\n" "@agentclientprotocol/claude-agent-acp@<v>,@agentclientprotocol/codex-acp@<v>,@github/copilot@1.0.100" > /etc/crew/crew.env'
+sudo chmod 600 /etc/crew/crew.env
+sudo systemctl restart crew-gateway.service
+```
+
+Or run the steps by hand, with the gateway untouched: `sudo CREW_NPM_PACKAGES=<list> /usr/local/bin/crew-npm.sh check`
+and then the same without `check`. A value edited on the host is lost when the host is replaced; the parameter is
+what survives.
+
+**See what is installed.**
+
+```
+ls /mnt/crewhome/.npm-packages/bin
+cat /mnt/crewhome/.npm-packages/.crew-npm-installed      # image digest | exact list
+sudo journalctl -u crew-gateway.service | grep -i 'npm'
+sudo docker exec crew sh -c 'command -v claude-agent-acp codex-acp copilot; node -v; npm -v'
+```
+
+**Change versions.** Change the list (stack parameter, or `crew.env` then restart). The marker no longer matches, so
+the install runs again. npm only adds: a package you drop from the list stays under `.npm-packages` until you delete
+it (`sudo rm -rf /mnt/crewhome/.npm-packages`, then restart, reinstalls the whole list). A new `ContainerImageDigest`
+also reinstalls once.
+
+**If the gateway does not start after setting it.** The check found no `node` or `npm` in the crew image, or could not
+run (docker down, image pull failed). The unit retries every 10 s, the health metric reads 0 and the
+`GatewayUnhealthy` alarm mails after about 10 minutes. The reason is one line, `ExtraNpmPackages is set but node/npm
+is not in the crew image ...`, in `sudo journalctl -u crew-gateway.service` and on the EC2 console:
+`aws ec2 get-console-output --instance-id <id> --latest --output text --region <region> | grep crew-npm` (no SSM
+needed). Recover: either set the parameter to empty (the host rolls and starts without it), or on the host put
+`CREW_NPM_PACKAGES=` in `/etc/crew/crew.env` and `sudo systemctl restart crew-gateway.service`. If the image has no
+node and npm, the real fix is an image that has them: build one `FROM ghcr.io/kirodotdev/kirocrew@<digest>` with
+Node added, push it to a registry the host can pull from, and pin it (that needs a template change to the image
+reference; this stack does not have one yet). `scripts/deploy.sh` runs the same check against `ContainerImageDigest`
+before an update, so a bad combination is caught on your machine.
+
+**Security.** npm packages run their install scripts, as the crew user, with network access, and what they install
+runs as that user inside the crew. The parameter pattern allows registry names with an optional version or tag only
+(no URLs, no `user/repo`, no flags). Pin an exact version on every entry, read the package before you add it, and
+treat a version bump as a code change.
+
 ### Confirm the alarm subscription
 
 The stack creates an SNS email subscription. AWS sends a confirmation mail to
@@ -396,7 +454,8 @@ on an ephemeral signing key. Then this section and `crew-seed.sh` can go.
 
 EC2 refuses launch-template user data over 16384 raw bytes, counted after `Fn::Sub` expands it
 (`InvalidUserData.Malformed`). `cfn-lint` and `validate-template` do not check it, so the update
-only fails midway and rolls back. The boot script is about 9900 bytes with the live parameters.
+only fails midway and rolls back. The boot script is about 12750 bytes with the live parameters (12850 with the three agent
+CLI packages in `ExtraNpmPackages`).
 
 - Check it: `python3 scripts/render-userdata.py --params <params.json> --stack <name> --blocks`
   (needs PyYAML). It prints the size and the biggest blocks. `scripts/deploy.sh` runs it and stops

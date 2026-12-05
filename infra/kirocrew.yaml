@@ -24,6 +24,8 @@ Metadata:
         Parameters: [LogRetentionDays, NotificationEmail, OwnerTag]
       - Label: {default: Company sign-in defaults (optional)}
         Parameters: [KiroSsoStartUrl, KiroSsoRegion]
+      - Label: {default: Agent CLIs to pre-install (optional)}
+        Parameters: [ExtraNpmPackages]
     ParameterLabels:
       AccessMode: {default: How humans reach the dashboard}
       NetworkMode: {default: Reuse an existing VPC or create one}
@@ -38,6 +40,7 @@ Metadata:
       OidcSessionTimeout: {default: ALB session length in seconds}
       KiroSsoStartUrl: {default: Company sign-in URL (IAM Identity Center access portal)}
       KiroSsoRegion: {default: Company sign-in region}
+      ExtraNpmPackages: {default: npm packages to install on the data home (agent CLI adapters)}
 
 Parameters:
 
@@ -349,6 +352,31 @@ Parameters:
       Optional. AWS region of that portal (Crew key agent.kas_sso_region), such
       as us-east-1. Used by the crew only together with KiroSsoStartUrl. Empty
       leaves the crew's own value alone.
+
+  # --- Agent CLIs. Optional, any AccessMode. Empty (the default) means the
+  # --- host installs nothing.
+
+  ExtraNpmPackages:
+    Type: String
+    Default: ''
+    MaxLength: 500
+    # Registry packages only: [@scope/]name[@version-or-tag], separated by commas
+    # or spaces. No quote, dollar, backtick, semicolon, pipe, ampersand, colon,
+    # equals or newline, so the value cannot leave the shell. A token starts with
+    # a letter or digit, so it can never read as an npm flag, and a slash is
+    # allowed only after an @scope, so user/repo (a GitHub install) is refused.
+    AllowedPattern: '^$|^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9._~^-]+)?([, ]+(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9._~^-]+)?)*$'
+    ConstraintDescription: >-
+      Comma- or space-separated npm registry specs such as
+      @github/copilot@1.0.100 (letters, digits and @ / . _ - ~ ^ only).
+    Description: >-
+      Optional. npm packages the host installs into the data home before the
+      gateway starts, for example the ACP adapters of the coding agents
+      (@agentclientprotocol/claude-agent-acp, @agentclientprotocol/codex-acp,
+      @github/copilot). Written to /etc/crew/crew.env as CREW_NPM_PACKAGES.
+      Pin a version on every entry: npm packages run install scripts as the
+      crew user. Empty installs nothing. Needs npm in the crew image; with none,
+      the host logs one line and carries on.
 
 Rules:
 
@@ -1455,6 +1483,50 @@ Resources:
         # --- before: cur=$(kirocrew_run config get "$1" 2>/dev/null | tr -d '"[:spa
         # Quotes and blanks are stripped so the compare does not depend on how
         # 'config get' prints a string.
+        # --- before: ( umask 077; printf 'CREW_NPM_PACKAGES=%s\n'
+        # ---------------------------------------------- 2d. agent CLI packages
+        # The gateway runs inside the container, so an 'npm i -g' on the host is
+        # invisible to it. ExtraNpmPackages (empty by default) lands in the
+        # root-only /etc/crew/crew.env as CREW_NPM_PACKAGES, which is the
+        # trigger: crew-npm.sh reads that variable from its own environment
+        # first and the file second, so an operator can set it on a live host
+        # without a stack update. channels.env is not used for this: crew-secrets
+        # rewrites it from the secret at every start and hands it to the gateway.
+        # The parameter pattern forbids every shell metacharacter and crew-npm.sh
+        # checks the same rule again, so a hand-edited file is held to it too.
+        # --- before: cat >/usr/local/bin/crew-npm.sh <<'SCRIPT'
+        # crew-npm.sh runs ONE one-shot container (same image digest, seccomp
+        # profile and mount as the gateway, entrypoint npm) that installs the
+        # list into /home/kirocrew/.npm-packages on the data home. Crew already
+        # searches {home}/.npm-packages/bin for claude-agent-acp, codex-acp and
+        # copilot (kiro_crew.env._EXTRA_PATH_DIRS), so the gateway needs no PATH
+        # change and the install survives host replacement. The marker file
+        # .npm-packages/.crew-npm-installed holds the image digest and the exact
+        # list: the same pair is skipped, a changed list or a new image digest
+        # installs again, so the first boot installs and later boots do nothing.
+        # npm only adds: a package dropped from the list stays on disk until
+        # someone deletes it. The npm cache goes to the container's /tmp so the
+        # data home does not grow. Empty list: no container, exit 0, in both
+        # steps, so nothing depends on node or npm unless the value is set.
+        # Two unit lines call the script. 'crew-npm.sh check' is a DEPENDENCY
+        # check, with no '-': when the list is non-empty it runs a one-shot
+        # container that must find node and npm in the image, and when it cannot
+        # the gateway does not start. A host that starts a half-configured crew
+        # is worse than one that says why it is down, and the answer is fixed by
+        # the digest, so ExtraNpmPackages with an image lacking npm fails the
+        # same way on every start (scripts/deploy.sh runs this check before the
+        # update). The message goes to the journal and to /dev/console, which
+        # 'aws ec2 get-console-output' reads without SSM; no CloudWatch agent
+        # ships ExecStartPre output, and the awslogs driver covers only the
+        # gateway container, which never starts. The unit then restarts every
+        # 10 s, and the GatewayUnhealthy alarm fires after about 10 minutes.
+        # A list that fails the pattern is skipped here and refused by the
+        # install step, so a typo in crew.env is not fatal. The install line
+        # keeps '-': registry or network trouble logs, exits 1, writes no marker,
+        # so the next start retries, and the gateway starts either way. If node
+        # or npm vanishes between the two steps (docker exit 127) it logs and
+        # exits 0. timeout 480 keeps a stalled registry under TimeoutStartSec.
+        # No dollar-brace in the script: this block goes through Fn::Sub.
         # --- before: cat >/etc/systemd/system/crew-gateway.service <<UNIT
         # -------------------------------------------------------- 3. gateway
         # --- before: TimeoutStartSec=900
@@ -1707,6 +1779,55 @@ Resources:
               SCRIPT
               chmod +x /usr/local/bin/crew-config.sh
 
+              mkdir -p /etc/crew
+              ( umask 077; printf 'CREW_NPM_PACKAGES=%s\n' '${ExtraNpmPackages}' >/etc/crew/crew.env )
+
+              cat >/usr/local/bin/crew-npm.sh <<'SCRIPT'
+              #!/bin/bash
+              set -uo pipefail
+              MOUNT=/mnt/crewhome
+              ENVF=/etc/crew/crew.env
+              LIST=$(printenv CREW_NPM_PACKAGES || true)
+              [ -n "$LIST" ] || LIST=$(sed -n 's/^CREW_NPM_PACKAGES=//p' "$ENVF" 2>/dev/null | tail -n 1)
+              LIST=$(printf '%s' "$LIST" | tr -s ',[:space:]' ' ' | sed 's/^ //;s/ $//')
+              [ -n "$LIST" ] || { echo "no npm packages requested; nothing to do"; exit 0; }
+              T='(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9._~^-]+)?'
+              RE="^$T( $T)*\$"
+              CHECK=0; [ $# -eq 0 ] || CHECK=1
+              [[ $LIST =~ $RE ]] || { [ $CHECK -eq 1 ] && exit 0; echo "CREW_NPM_PACKAGES is not a list of plain npm registry specs; refusing"; exit 1; }
+              IMG=ghcr.io/kirodotdev/kirocrew@${ContainerImageDigest}
+              if [ $CHECK -eq 1 ]; then
+                out=$(timeout 300 docker run --rm --entrypoint sh \
+                  --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \
+                  "$IMG" -c 'm=; for t in node npm; do command -v $t >/dev/null 2>&1 || m="$m $t"; done; [ -z "$m" ] || { echo "missing:$m"; exit 3; }; echo "node $(node -v) npm $(npm -v)"' 2>&1)
+                rc=$?
+                out=$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')
+                if [ $rc -eq 0 ]; then echo "node and npm are in the crew image: $out"; exit 0; fi
+                if [ $rc -eq 3 ]; then msg="ExtraNpmPackages is set but node/npm is not in the crew image ($out); unset it, or use an image that has them"
+                else msg="ExtraNpmPackages is set but the node/npm check could not run in the crew image (exit $rc: $out); unset it, or fix docker or the image"; fi
+                echo "FATAL: $msg" >&2
+                { echo "crew-npm: $msg" >/dev/console; } 2>/dev/null || true
+                exit 1
+              fi
+              mountpoint -q "$MOUNT" || { echo "data home not mounted; not installing npm packages"; exit 1; }
+              MARK=$MOUNT/.npm-packages/.crew-npm-installed
+              WANT="$IMG|$LIST"
+              [ "$(cat "$MARK" 2>/dev/null)" != "$WANT" ] || { echo "npm packages already installed: $LIST"; exit 0; }
+              set -f; set -- $LIST; set +f
+              echo "installing npm packages into the data home: $*"
+              timeout 480 docker run --rm --entrypoint npm \
+                --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \
+                -v "$MOUNT:/home/kirocrew" \
+                -e KIROCREW_HOME=/home/kirocrew \
+                "$IMG" install -g --prefix /home/kirocrew/.npm-packages \
+                --cache /tmp/npm-cache --no-audit --no-fund "$@"
+              rc=$?
+              if [ $rc -eq 127 ]; then echo "npm is not in the crew image; installed nothing (runbook: Pre-installing agent CLIs)"; exit 0; fi
+              [ $rc -eq 0 ] || { echo "npm install failed (exit $rc); the gateway starts without these packages"; exit 1; }
+              printf '%s\n' "$WANT" >"$MARK" && echo "npm packages installed: $LIST"
+              SCRIPT
+              chmod +x /usr/local/bin/crew-npm.sh
+
               cat >/etc/systemd/system/crew-gateway.service <<UNIT
               [Unit]
               Description=Kiro Crew Gateway
@@ -1720,6 +1841,8 @@ Resources:
               ExecStartPre=/usr/local/bin/crew-seed.sh
               ExecStartPre=-/usr/local/bin/crew-config.sh
               ExecStartPre=/usr/bin/test -s /etc/crew/kirocrew-seccomp.json
+              ExecStartPre=/usr/local/bin/crew-npm.sh check
+              ExecStartPre=-/usr/local/bin/crew-npm.sh
               ExecStart=/usr/bin/docker run --rm --name crew \\
                 --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \\
                 --log-driver=awslogs \\
@@ -1797,6 +1920,7 @@ Resources:
                 - ''
               KiroSsoStartUrl: !Ref KiroSsoStartUrl
               KiroSsoRegion: !Ref KiroSsoRegion
+              ExtraNpmPackages: !Ref ExtraNpmPackages
               # Crew runs a DNS-rebinding barrier: the Host header must name a
               # host it serves, and the allowlist is derived from the CSRF origin
               # allowlist. Behind CloudFront the browser sends the custom domain,

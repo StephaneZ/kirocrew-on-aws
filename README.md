@@ -260,6 +260,7 @@ and the template object uploaded before validation runs.
 | `NotificationEmail` | — | Alarm destination. Must be confirmed after deploy |
 | `OwnerTag` | `kirocrew` | Distinguishes multiple Gateways in one account; globally unique names derive from stack name plus this |
 | `KiroSsoStartUrl`, `KiroSsoRegion` | — | Optional, any `AccessMode`. The IAM Identity Center access portal URL (`https://…/start`) and its region that the crew's **Company sign-in** form starts filled in with. Empty = nothing is set and an existing value is never cleared. See [Company sign-in defaults](#company-sign-in-defaults) |
+| `ExtraNpmPackages` | — | Optional, any `AccessMode`. Comma- or space-separated npm registry specs the host installs into the data home before the gateway starts, such as the ACP adapters of the coding agents. Empty = nothing is installed and nothing depends on node or npm. **When set, the crew image must contain node and npm, or the gateway does not start.** See [Pre-installing agent CLIs](#pre-installing-agent-clis) |
 
 ### Company sign-in defaults
 
@@ -270,6 +271,33 @@ nothing is called and a value you set by hand is never cleared. A non-empty para
 at the next restart. Setting one on an existing stack changes the LaunchTemplate, so the Auto Scaling group
 replaces the instance once. To apply the same on a live host without a stack update, see the
 [runbook](runbook.md#company-sign-in-defaults-agentkas_sso_start_url-and-agentkas_sso_region).
+
+### Pre-installing agent CLIs
+
+The gateway runs inside the crew container, so an `npm i -g` on the host is invisible to it. `ExtraNpmPackages`
+(optional, default empty) installs npm packages into the data home instead, where they survive host
+replacement. Use it for the ACP adapters of the coding agents, pinned:
+
+```
+@agentclientprotocol/claude-agent-acp@<version>,@agentclientprotocol/codex-acp@<version>,@github/copilot@1.0.100
+```
+
+- **Trigger.** The value is written to the root-only `/etc/crew/crew.env` as `CREW_NPM_PACKAGES`. Two lines of the
+  gateway unit run `crew-npm.sh`. An empty value does nothing: no container, no dependency.
+- **Install.** One one-shot container (same image, seccomp profile and mount as the gateway) runs
+  `npm install -g --prefix /home/kirocrew/.npm-packages`. Crew already searches `~/.npm-packages/bin` for the
+  adapters, so no PATH change is needed. A marker file records the image digest and the exact list: the first boot
+  installs, later boots skip, a changed list or a new image installs again. A failed install is logged and does not
+  stop the gateway.
+- **Dependency.** A non-empty value requires `node` and `npm` in the crew image. A first step checks that in the
+  same image, and if either is missing **the gateway does not start**, with one line naming the setting. The answer
+  is fixed by the image digest, so `scripts/deploy.sh` runs the same check before it updates the stack.
+- **Safety.** The parameter accepts registry specs only (letters, digits and `@ / . _ - ~ ^`, no quotes, `$`, `;`,
+  `|`, `&`, no `user/repo` or URL). npm packages run install scripts as the crew user: pin every version and
+  review the packages.
+
+The runbook has the live-host steps (no stack update), how to see what is installed, and how to change versions:
+[Pre-installing agent CLIs](runbook.md#pre-installing-agent-clis).
 
 ### Two steps that need a human after `deploy.sh` finishes
 

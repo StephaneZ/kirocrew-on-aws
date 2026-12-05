@@ -80,6 +80,31 @@ AUTH_PROVIDER=$(pval AuthProvider); AUTH_PROVIDER=${AUTH_PROVIDER:-cognito}
 # template's AllowedPattern is the real gate; this just fails before the lint.
 SSO_URL=$(pval KiroSsoStartUrl)
 [[ -z "$SSO_URL" || "$SSO_URL" == https://* ]] || die "KiroSsoStartUrl must be empty or start with https:// (got: $SSO_URL)"
+# Optional agent CLIs (ExtraNpmPackages): empty is fine (host installs nothing).
+# Same rule as the template's AllowedPattern (keep the two in step): registry specs
+# [@scope/]name[@version], comma or space separated, no shell metacharacters.
+NPM_PKGS=$(pval ExtraNpmPackages)
+if [[ -n "$NPM_PKGS" ]]; then
+  python3 - "$NPM_PKGS" <<'PY' || die "ExtraNpmPackages is not a list of plain npm registry specs (letters, digits and @ / . _ - ~ ^, separated by commas or spaces): $NPM_PKGS"
+import re,sys
+t=r'(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9._~^-]+)?'
+sys.exit(0 if len(sys.argv[1])<=500 and re.fullmatch(t+'(?:[, ]+'+t+')*',sys.argv[1]) else 1)
+PY
+  ok "ExtraNpmPackages: $NPM_PKGS"
+  # The host refuses to start the gateway when ExtraNpmPackages is set and the
+  # crew image has no node or npm, and whether it has them is fixed by the image
+  # digest. Ask the image here, before the stack update replaces the host.
+  IMG_DIGEST=$(pval ContainerImageDigest)
+  [[ -n "$IMG_DIGEST" ]] || IMG_DIGEST=$(sed -n '/^  ContainerImageDigest:/,/^  [A-Za-z]/s/^ *Default: *\(sha256:[0-9a-f]*\).*/\1/p' "$TEMPLATE" | head -1)
+  if command -v docker >/dev/null 2>&1 && [[ -n "$IMG_DIGEST" ]]; then
+    docker run --rm --entrypoint sh "ghcr.io/kirodotdev/kirocrew@$IMG_DIGEST" -c \
+      'for t in node npm; do command -v $t >/dev/null 2>&1 || { echo "missing: $t"; exit 3; }; done; echo "node $(node -v) npm $(npm -v)"' \
+      || die "ExtraNpmPackages is set but node/npm is not in the crew image $IMG_DIGEST; the host would not start the gateway. Unset it, or use an image that has them."
+    ok "crew image has node and npm"
+  else
+    warn "docker or the image digest is not available here, so node/npm in the crew image was not checked; the host refuses to start the gateway if they are missing"
+  fi
+fi
 # front-door needs us-east-1 (CloudFront cert, CLOUDFRONT-scoped WAF); the template
 # asserts it too. Checking here gives a readable failure instead of a rules
 # violation mid-create. ssm-only is not pinned.
