@@ -1479,7 +1479,12 @@ Resources:
               # that exists, so a restored data home keeps its own state.
               #
               # The leaf list mirrors sandbox_precreate._CREW_PRECREATE_READONLY_FILE_LEAVES
-              # in Kiro Crew 0.14.2 (24 names). Re-check it whenever ContainerImageDigest
+              # in Kiro Crew 0.14.2 (24 names). The md-notebook files mirror
+              # _MD_NOTEBOOK_PRECREATE_CONTENT (pat 0 bytes, vaults.json "[]\n",
+              # settings.json "{}\n") and live_target.json mirrors
+              # _LIVE_TARGET_PRECREATE_CONTENT (b'{\n  "checkout": null\n}\n', 23 bytes).
+              # Crew refuses the spawn when these are absent and its link fails, and it
+              # wants link count 1. Re-check it whenever ContainerImageDigest
               # changes: a leaf missing from this list is refused at the first sandboxed
               # spawn, one name at a time. config.json, agent_model_state.json and its
               # .lock are on the list for a fresh data home; on an existing one they are
@@ -1542,6 +1547,31 @@ Resources:
                 publish "$P"
                 echo "seeded $leaf"
               done
+
+              # Dirs for the md-notebook and live-target mask targets (mkdir only if absent).
+              # mk REL MODE; seed REL FORMAT (same rules as the leaves, any content).
+              mk() {
+                [ -d "$MOUNT/$1" ] && return 0
+                mkdir -m "$2" "$MOUNT/$1"
+                if [ -e "$REF" ]; then chown --reference="$REF" "$MOUNT/$1" 2>/dev/null || true; fi
+                echo "made dir $1"
+              }
+              seed() {
+                if [ -e "$MOUNT/$1" ] || [ -L "$MOUNT/$1" ]; then return 0; fi
+                printf -- "$2" > "$TMP"
+                publish "$MOUNT/$1"
+                echo "seeded $1"
+              }
+              mk md-notebook-staging 0700
+              mk live-target-staging 0700
+              mk workspace 0755
+              mk workspace/md-notebook 0755
+              for d in md-notebook-staging workspace/md-notebook; do
+                seed "$d/pat" ''
+                seed "$d/vaults.json" '[]\n'
+                seed "$d/settings.json" '{}\n'
+              done
+              seed live_target.json '{\n  "checkout": null\n}\n'
               SCRIPT
               chmod +x /usr/local/bin/crew-seed.sh
 

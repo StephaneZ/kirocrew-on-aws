@@ -305,6 +305,18 @@ it retries and gives up. Plain write plus rename works. Before each start,
   `_CREW_PRECREATE_READONLY_FILE_LEAVES`: `cloud_launch_state.json`, `microvm_crews.json`,
   `computer_use.json`, `denied_commands.json`, `config.local.json` and so on). `{}` means the same
   as "absent" to every reader, and it is the same text Crew writes itself on a mount that links.
+- The md-notebook and live-target mask targets, only when absent (mirrors
+  `_MD_NOTEBOOK_PRECREATE_CONTENT` and `_LIVE_TARGET_PRECREATE_CONTENT`). Dirs first, made only
+  when missing: `md-notebook-staging` (0700), `live-target-staging` (0700), `workspace` (0755),
+  `workspace/md-notebook` (0755). Then, in both `md-notebook-staging/` and `workspace/md-notebook/`:
+  `pat` (0 bytes), `vaults.json` (`[]` and a newline, 3 bytes), `settings.json` (`{}` and a newline,
+  3 bytes). Then `live_target.json` in the data home: exactly 23 bytes,
+  `{`, newline, two spaces, `"checkout": null`, newline, `}`, newline.
+
+All files are mode 0600, owned like `config.json`. Link count must be 1: Crew refuses to start a
+sandboxed spawn on a mask target with more than one link, so never hard-link or copy these in with
+`cp -l`. Check with `stat -c '%a %s %h %n'`: `pat` 0 bytes, the JSON files 3 bytes, `live_target.json`
+23 bytes, mode 600, links 1.
 
 A file that exists is never touched. The script stops the start when the data home is not
 mounted, or when `token_signing.key` exists but is under 32 bytes (remove it by hand). When you
