@@ -517,6 +517,10 @@ sudo systemctl restart crew-gateway.service
 storage facts to know before trusting a restore, and troubleshooting for the failure modes that
 produce misleading symptoms.
 
+The Gateway host seeds a few state files before each start because S3 Files has no hard links; if
+you see "Session expired" after every restart or `REFUSING to launch` in the log, read
+`runbook.md`, "Why the host seeds files (S3 Files has no hard links)".
+
 ## Cost
 
 Not priced against the calculator; these are magnitudes.

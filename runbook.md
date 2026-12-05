@@ -184,13 +184,24 @@ Neither half matches a credential pattern on its own.
 
 ### dashboard.url is set for you in front-door mode
 
-In front-door mode the Gateway host writes `dashboard.url` (`https://<DomainName>`) into
-`/mnt/crewhome/config.json` before every start (`crew-config.sh`, run as `ExecStartPre`). Crew
-then builds the mobile link and the session-link URL from your domain, so `/api/auth/mobile-link`
-no longer answers **409 `external_origin_unavailable`**. Other keys in `config.json` are kept. If
-the file is not valid JSON the script leaves it alone and the Gateway still starts, but the link
-stays broken. The value is re-applied on every start, so a hand-edited `dashboard.url` is
-overwritten at the next restart. In ssm-only mode nothing is written.
+In front-door mode the Gateway host sets `dashboard.url` (`https://<DomainName>`) before every
+start (`crew-config.sh`, run as `ExecStartPre`). It does not edit `config.json` itself. It runs
+Crew's own setter in a one-shot container (same image digest and mount as the Gateway):
+`kirocrew config get dashboard.url`, and `kirocrew config set dashboard.url <url>` only when the
+value differs. Crew then builds the mobile link and the session-link URL from your domain, so
+`/api/auth/mobile-link` no longer answers **409 `external_origin_unavailable`**. Other keys are
+kept. In ssm-only mode nothing is set.
+
+**A pending edit blocks the setter.** On a data home that already has its saved copy of
+`config.json`, Crew holds any change made outside Crew (a hand edit, an old script) until the
+owner approves it. While one is held, `config set` is refused, the script fails, and the Gateway
+still starts without the link. Fix it once: Settings > Security > **Settings files changed
+outside Kiro Crew**, read the `config.json` row, click **Apply**, then restart the Gateway. Or on
+the host: `sudo docker exec crew kirocrew config pending`, then run the `apply` line it prints.
+Never edit `config.json` by hand to get around this.
+
+A hand-set `dashboard.url` is replaced at the next restart. Check the last run with
+`sudo journalctl -u crew-gateway.service | grep -i dashboard.url`.
 
 If you are on a host that predates this, or the script failed, the session-link URL names
 `http://localhost:5476` because `dashboard.url` is unset. Substitute your own host, or paste the
@@ -281,6 +292,71 @@ With `AuthProvider=oidc` the same applies, with the IdP in place of Cognito: the
 Missing egress produces a *timeout* rather than a refusal, because the packets are dropped
 rather than rejected — which is why the symptom is a five-second hang and then a 500, and why
 it looks like an application fault when it is a network one.
+
+## Why the host seeds files (S3 Files has no hard links)
+
+S3 Files answers `link(2)` with errno 31 (EMLINK; some paths show 524). Crew publishes a few
+files by hard link and only treats EPERM, 95 and ENOSYS as "no hard links here", so on this mount
+it retries and gives up. Plain write plus rename works. Before each start,
+`/usr/local/bin/crew-seed.sh` (`ExecStartPre`, no leading `-`) creates what Crew could not:
+
+- `token_signing.key`: 32 random bytes, only when absent.
+- 24 small files that hold `{}` and a newline, only when absent (the list mirrors Crew 0.14.2's
+  `_CREW_PRECREATE_READONLY_FILE_LEAVES`: `cloud_launch_state.json`, `microvm_crews.json`,
+  `computer_use.json`, `denied_commands.json`, `config.local.json` and so on). `{}` means the same
+  as "absent" to every reader, and it is the same text Crew writes itself on a mount that links.
+
+A file that exists is never touched. The script stops the start when the data home is not
+mounted, or when `token_signing.key` exists but is under 32 bytes (remove it by hand). When you
+change `ContainerImageDigest`, re-check the list against the new image: a missing name is
+refused at the first sandboxed spawn, one name per boot.
+
+**Symptoms when the seed is missing**
+
+- **"Session expired"** in the dashboard after every Gateway restart. The log says
+  `token signing key ... did not converge to a valid persisted key after 50 attempts; using
+  ephemeral secret`.
+- **`sandbox: REFUSING to launch - could not create the governance ceiling ...`** about once per
+  spawn, naming one file at a time.
+- **MCP servers quarantined**: `kirocrew-core`, `-cron`, `-guide`, `-mate` show
+  `failed 3 consecutive probes`. Each probe is a sandboxed spawn, so the refusal above is the cause.
+- **`builtin_adoption: Adoption staging of <app> failed`**, 15 apps per boot. Same cause.
+- Connectors and coding agents answer nothing. Chats that need a sandboxed spawn do not start.
+
+`kirocrew doctor` and `kirocrew cloud doctor` stay green on all of these. Do not trust them for
+this fault. Read the log and the files.
+
+**Verify** (SSM session on the host)
+
+```bash
+sudo ls -l /mnt/crewhome/token_signing.key          # 32 bytes, owner-only
+sudo journalctl -u crew-gateway.service | grep crew-seed   # "seeded ..." on a fresh data home
+```
+
+In CloudWatch (`/kirocrew/<stack-name>`, stream `gateway`), after the newest boot: zero lines with
+`REFUSING to launch`, zero with `using ephemeral secret`. Expect a few harmless
+`loosening provenance: could not adopt <file> at start` warnings (same hard-link cause), and
+`Config write-back failed: [Errno 524] ... config.json.bak` noise. After the first boot on a new
+key, expect one `chat_tag_grants ... not certified at boot; quarantined` pair, once.
+
+**Retry server.** The MCP quarantine outlives a restart. After the refusals stop, open
+**MCP Servers**, select **Retry server** on each quarantined `kirocrew-*` row (`kirocrew-core`,
+`-cron`, `-guide`, `-mate`).
+
+**First sign-in on a host with a persisted key.** No automatic sign-in exists: Crew has no
+trusted-header or OIDC login for its own dashboard, so the front door's sign-in does not sign you
+in to Crew. Mint one token per person, with the browser already open at the token banner:
+
+1. `sudo docker exec crew kirocrew token --ttl 20h` (20 hours is the maximum session). Read the
+   token the way the section above shows, and paste it into the banner within 5 minutes. The token
+   itself lives 5 minutes.
+2. Redeeming it sets the session cookie and a refresh cookie. The refresh cookie renews the
+   session silently and lasts 30 days idle. After 30 idle days, or in a new browser, mint again.
+3. Restart the Gateway once and confirm nobody was signed out. That proves the key persisted.
+
+**Upstream.** The real fix is in Crew: treat errno 31 and 524 as "no hard links" in
+`owner_only_files._LINK_UNSUPPORTED_ERRNOS`, and make `kirocrew doctor` say when the Gateway runs
+on an ephemeral signing key. Then this section and `crew-seed.sh` can go.
 
 ## Self-healing: the Auto Scaling group
 

@@ -1462,15 +1462,109 @@ Resources:
               fi
               echo "seccomp profile verified: $got"
 
+              # ------------------------------------------------- 2b. seed link-less state
+              # S3 Files answers link(2) with EMLINK (errno 31, and 524 for NFS-style
+              # ENOTSUPP). Crew publishes some files by hard link and only treats
+              # EPERM, 95 and ENOSYS as "this filesystem has no hard links", so here:
+              #   (a) token_signing.key is never persisted. Every restart signs with a
+              #       fresh in-memory key and everyone sees "Session expired".
+              #   (b) the empty governance ceilings (cloud_launch_state.json and the
+              #       rest of the list below) cannot be linked in, so every sandboxed
+              #       spawn is refused ("REFUSING to launch"). The kirocrew-* MCP
+              #       servers then fail their probes and are quarantined, and the
+              #       built-in app adoption fails.
+              # Plain write plus rename works on this mount, so the host does it before
+              # the container starts. Crew reads an existing file and never links.
+              # Existing files are never touched (mv -n). Nothing here edits a file
+              # that exists, so a restored data home keeps its own state.
+              #
+              # The leaf list mirrors sandbox_precreate._CREW_PRECREATE_READONLY_FILE_LEAVES
+              # in Kiro Crew 0.14.2 (24 names). Re-check it whenever ContainerImageDigest
+              # changes: a leaf missing from this list is refused at the first sandboxed
+              # spawn, one name at a time. config.json, agent_model_state.json and its
+              # .lock are on the list for a fresh data home; on an existing one they are
+              # present and skipped. Upstream fix: treat errno 31 and 524 as "no hard
+              # links" in owner_only_files._LINK_UNSUPPORTED_ERRNOS, then none of this
+              # is needed.
+              #
+              # Run as ExecStartPre WITHOUT a leading '-', like the seccomp test below:
+              # starting the gateway on an unseeded data home gives a half-working
+              # crew that looks healthy (kirocrew doctor stays green on both faults),
+              # so a seed that cannot run must stop the start. It refuses when the data
+              # home is not mounted, so it cannot seed the root volume under the mount.
+              # systemd retries every 10 s (Restart=always), so a slow mount heals.
+              # No dollar-brace in this script: this block goes through Fn::Sub.
+              cat >/usr/local/bin/crew-seed.sh <<'SCRIPT'
+              #!/bin/bash
+              set -eu
+              umask 077
+              MOUNT=/mnt/crewhome
+              STAGE="$MOUNT/auth-store-staging"
+              REF="$MOUNT/config.json"
+              mountpoint -q "$MOUNT" || { echo "FATAL: $MOUNT is not mounted; not seeding"; exit 1; }
+              mkdir -p -m 700 "$STAGE"
+              TMP="$STAGE/.seed.$$"
+              trap 'rm -f "$TMP"' EXIT
+
+              # publish TARGET: move the staged file into place, never overwriting.
+              publish() {
+                chmod 0600 "$TMP"
+                if [ -e "$REF" ]; then chown --reference="$REF" "$TMP" 2>/dev/null || true; fi
+                mv -n "$TMP" "$1"
+                rm -f "$TMP"
+                [ -e "$1" ] || { echo "FATAL: could not publish $1"; exit 1; }
+              }
+
+              K="$MOUNT/token_signing.key"
+              if [ -e "$K" ] || [ -L "$K" ]; then
+                if [ "$(stat -c %s "$K")" -lt 32 ]; then
+                  echo "FATAL: $K is shorter than 32 bytes; Crew refuses to start on it. Remove it by hand."
+                  exit 1
+                fi
+              else
+                head -c 32 /dev/urandom > "$TMP"
+                [ "$(stat -c %s "$TMP")" -eq 32 ] || { echo "FATAL: could not read 32 random bytes"; exit 1; }
+                publish "$K"
+                echo "seeded token_signing.key"
+              fi
+
+              for leaf in cloud_launch_state.json microvm_crews.json computer_use.json \
+                  oauth_endpoints.json aws_service_consent.json denied_commands.json mcp.json \
+                  decisions_consent.json memory_provider_consent.json update_next_start.json \
+                  chat_steering_off.json yolo_ack.json shared_crew_preview.json \
+                  ssh_auth_sock_consent.json project_hooks_consent.json \
+                  credential_redaction.json mcp_body_fields.json settings_seeds.json \
+                  registry_trust.json config.json config.local.json cloud.json \
+                  agent_model_state.json agent_model_state.json.lock; do
+                P="$MOUNT/$leaf"
+                if [ -e "$P" ] || [ -L "$P" ]; then continue; fi
+                printf '{}\n' > "$TMP"
+                publish "$P"
+                echo "seeded $leaf"
+              done
+              SCRIPT
+              chmod +x /usr/local/bin/crew-seed.sh
+
               # ------------------------------------------------- 2c. dashboard.url
               # Crew builds the mobile link and the session-link URL from dashboard.url.
               # Unset, the session link names http://localhost:5476 and
               # /api/auth/mobile-link answers 409 external_origin_unavailable. The key
               # lives only in config.json (no environment override) and Crew's own
               # write-back fails on this mount (errno 524), so the host merges it in
-              # before each start. Front-door mode only: in ssm-only mode DashboardUrl is
-              # empty and the script does nothing. It writes only when the data home is
-              # mounted, so it cannot seed a config.json that the real mount would hide.
+              # before each start, with Crew's own setter in a one-shot container (same
+              # image digest, mount and KIROCREW_HOME as the gateway). The setter writes
+              # config.json and Crew's endorsed copy of it together, so the change is
+              # never held as "edited outside Kiro Crew". Never edit config.json by
+              # hand here: on a sealed data home that is held until the owner clicks
+              # Apply (Settings > Security). The same rule makes this script fail, not
+              # force, when a held edit is already pending: the owner must Apply or
+              # discard it first. Failing costs only the link, because the unit line
+              # below starts with '-'.
+              # Front-door mode only: in ssm-only mode DashboardUrl is empty and the
+              # script does nothing. It runs only when the data home is mounted, so it
+              # cannot seed a config.json that the real mount would hide.
+              # Left out of the one-shot on purpose: ports, log driver, channels.env
+              # and the xdg-data mount, none of which the setter reads.
               cat >/usr/local/bin/crew-config.sh <<'SCRIPT'
               #!/bin/bash
               set -euo pipefail
@@ -1478,37 +1572,22 @@ Resources:
               MOUNT=/mnt/crewhome
               [ -n "$URL" ] || { echo "no dashboard URL for this AccessMode; nothing to do"; exit 0; }
               mountpoint -q "$MOUNT" || { echo "data home not mounted; not writing config.json"; exit 1; }
-              python3 - "$URL" "$MOUNT/config.json" <<'PY'
-              import json, os, sys
-              url, path = sys.argv[1], sys.argv[2]
-              try:
-                  with open(path) as f:
-                      cfg = json.load(f)
-              except FileNotFoundError:
-                  cfg = {}
-              except ValueError as e:
-                  sys.exit("config.json is not valid JSON, left untouched: %s" % e)
-              if not isinstance(cfg, dict):
-                  sys.exit("config.json is not a JSON object, left untouched")
-              dash = cfg.get("dashboard", {})
-              if not isinstance(dash, dict):
-                  sys.exit("config.json dashboard is not an object, left untouched")
-              if dash.get("url") == url:
-                  print("dashboard.url already %s" % url)
-                  sys.exit(0)
-              dash["url"] = url
-              cfg["dashboard"] = dash
-              text = json.dumps(cfg, indent=2) + "\n"
-              tmp = path + ".tmp"
-              try:
-                  with open(tmp, "w") as f:
-                      f.write(text)
-                  os.replace(tmp, path)
-              except OSError:
-                  with open(path, "w") as f:      # shortcut: not atomic, only if the mount refuses rename
-                      f.write(text)
-              print("dashboard.url set to %s" % url)
-              PY
+              kirocrew_run() {
+                docker run --rm --entrypoint /usr/local/bin/kirocrew \
+                  --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \
+                  -v "$MOUNT:/home/kirocrew" \
+                  -e KIROCREW_HOME=/home/kirocrew \
+                  ghcr.io/kirodotdev/kirocrew@${ContainerImageDigest} "$@"
+              }
+              # Quotes and blanks are stripped so the compare does not depend on how
+              # 'config get' prints a string.
+              cur=$(kirocrew_run config get dashboard.url 2>/dev/null | tr -d '"[:space:]' || true)
+              if [ "$cur" = "$URL" ]; then
+                echo "dashboard.url already $URL"
+                exit 0
+              fi
+              kirocrew_run config set dashboard.url "$URL"
+              echo "dashboard.url set to $URL"
               SCRIPT
               chmod +x /usr/local/bin/crew-config.sh
 
@@ -1521,7 +1600,12 @@ Resources:
               [Service]
               Restart=always
               RestartSec=10
+              # crew-config.sh runs a container before the gateway, so the first boot
+              # pulls the image inside the pre-start phase. systemd's default 90 s
+              # start timeout is too short for that on a slow egress path.
+              TimeoutStartSec=900
               ExecStartPre=-/usr/bin/docker rm -f crew
+              ExecStartPre=/usr/local/bin/crew-seed.sh
               ExecStartPre=-/usr/local/bin/crew-config.sh
               ExecStartPre=/usr/bin/test -s /etc/crew/kirocrew-seccomp.json
               ExecStart=/usr/bin/docker run --rm --name crew \\
@@ -2206,6 +2290,12 @@ Outputs:
     Condition: IsFrontDoor
     Description: Public HTTPS entry point, behind WAF then Cognito then Crew's own token.
     Value: !Sub 'https://${DomainName}'
+  ConnectorRedirectUri:
+    Condition: IsFrontDoor
+    Description: >-
+      Register this redirect URI at GitHub, Asana, Google and Slack apps. For Atlassian,
+      the admin adds https://<DomainName>/** under Connectors (Atlassian MCP server).
+    Value: !Sub 'https://${DomainName}/api/connections/oauth/callback'
   CognitoUserPoolId:
     Condition: IsFrontDoor
     Description: Create your user here; self-signup is disabled. MFA follows MfaMode.
