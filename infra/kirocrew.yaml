@@ -1207,9 +1207,17 @@ Resources:
         - {Key: auto-delete, Value: 'no'}
 
   # ================================================================ S3 Files
-  # The data home itself. Crew's KIROCREW_HOME points at the mount, so every
-  # SQLite database, conversation log and memory file lands in the state bucket
-  # as an object. No sync script, no scheduled job.
+  # The data home itself. The mount is the container user's HOME
+  # (/mnt/crewhome on the host, /home/kirocrew in the container) and Crew's own
+  # state lives in the standard place under it, KIROCREW_HOME=
+  # /home/kirocrew/.kiro/crew (host: /mnt/crewhome/.kiro/crew), so every SQLite
+  # database, conversation log and memory file lands in the state bucket as an
+  # object. HOME-level data (.node, .npm-packages, xdg-data, kiro-cli's own
+  # ~/.kiro tree, agent login dirs) sits beside it and persists too. No sync
+  # script, no scheduled job. Never point KIROCREW_HOME at HOME itself: Crew
+  # then treats HOME as a managed root and refuses every member (Bot) chat with
+  # "Essential source /home/kirocrew: managed memory/member state cannot be a
+  # project resource" (kiro_crew.member_essential_context, Crew 0.14.2).
   #
   # Availability-zone constraint: a mount target exists in ONE subnet, and a
   # client must be in that subnet's AZ to reach it. The instance therefore lands
@@ -1333,15 +1341,13 @@ Resources:
                 Effect: Allow
                 Action: ['logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams']
                 Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/kirocrew/${AWS::StackName}:*'
-              # Only when ExtraNpmPackages is set: cfn-init reads this stack's
-              # launch template metadata, which holds crew-node.py.
-              - !If
-                - NpmRequested
-                - Sid: ReadOwnInitMetadata
-                  Effect: Allow
-                  Action: 'cloudformation:DescribeStackResource'
-                  Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*'
-                - !Ref AWS::NoValue
+              # Always: cfn-init reads this stack's launch template metadata,
+              # which holds crew-migrate.py (every boot) and crew-node.py (only
+              # when ExtraNpmPackages is set).
+              - Sid: ReadOwnInitMetadata
+                Effect: Allow
+                Action: 'cloudformation:DescribeStackResource'
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*'
               - Sid: PublishOwnMetrics
                 Effect: Allow
                 Action: 'cloudwatch:PutMetricData'
@@ -1366,15 +1372,50 @@ Resources:
   LaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
     Metadata:
-      # crew-node.py does not ship in UserData: with it the rendered user data
-      # is over the guard (see the notes above UserData). It is written by
-      # cfn-init at boot, and only when ExtraNpmPackages is not empty. cfn-init
+      # Two files ship here instead of in UserData, which is at its size guard
+      # (see the notes above UserData). cfn-init writes both at every boot and
       # needs aws-cfn-bootstrap and cloudformation:DescribeStackResource on this
-      # stack (InstanceRole, ReadOwnInitMetadata). If it fails the host logs a
-      # warning and carries on, and crew-npm.sh then skips the Node download.
-      # Editing this block alone does NOT replace the instance, because Init
-      # metadata is not part of the launch template: bump crew-generation in
-      # UserData to roll it. Comments live here, not in the file, and the file
+      # stack (InstanceRole, ReadOwnInitMetadata). Editing this block alone does
+      # NOT replace the instance, because Init metadata is not part of the
+      # launch template: bump crew-generation in UserData to roll it.
+      #
+      # crew-migrate.py (host python3, 3.9 is enough) is the one-time move of
+      # Crew's own state from the data-home root into .kiro/crew, run as the
+      # first ExecStartPre of crew-gateway.service. Why: the data home used to
+      # BE HOME (KIROCREW_HOME=/home/kirocrew), and Crew refuses every member
+      # chat when HOME is one of its managed roots. The unit line skips the
+      # script when /mnt/crewhome/.crew-layout exists (the marker it writes), so
+      # a migrated host never needs cfn-init to start. Before the marker exists
+      # a missing script is fatal and the unit line retries cfn-init itself:
+      # starting Crew on a data home that is not moved would create a second,
+      # empty crew beside the real one. The script only renames (S3 Files has no
+      # hard links, so never cp -l or rsync --link). What it moves: names on its
+      # allowlist (every top-level name Crew 0.14.2 itself creates: config/
+      # paths.py, sandbox_leaves.py, sandbox_precreate.py, security/
+      # paths_lists.py and each config_dir() or data_home() join in the package,
+      # plus what crew-seed.sh seeds and a few name patterns such as workspace-*),
+      # and any plain non-dot FILE at the root (Crew's markers, locks and json
+      # state, which nothing else writes to HOME there; the list of those is
+      # open-ended, 49 of 207 names in a real 0.14 data home were of that kind).
+      # What it will not guess: a non-dot DIRECTORY it does not know. That stops
+      # the whole run before anything moves (exit 2, nothing half moved) and
+      # says which names; a person then runs it by hand once with --move or
+      # --stay. Check the allowlist when ContainerImageDigest changes. Kept at
+      # the root on purpose: .crew-data-home (the mount sentinel), .crew-layout,
+      # .kiro (kiro-cli's own tree; crew goes inside it), .node, .npm-packages,
+      # xdg-data. Unknown dot-names (.ssh, .aws, .claude ...) stay and are
+      # logged. Order: plan,
+      # check for clashes, write the journal .crew-migrating, rename each name,
+      # verify, write the marker, delete the journal. A kill in between leaves
+      # the journal, the unit has not started the gateway, and the next run
+      # resumes. Flags: --dry-run, --rollback (moves every entry in .kiro/crew
+      # back, deletes the marker; run it with the gateway stopped), --move NAME,
+      # --stay NAME (once, by hand, for an unknown name), --names FILE|- (sorts
+      # an 'ls -Ap' listing, directories end in /, touches nothing), --root DIR.
+      #
+      # crew-node.py is written only when ExtraNpmPackages is not empty. If
+      # cfn-init fails the host logs a warning and carries on, and crew-npm.sh
+      # then skips the Node download. Comments live here, not in the files. It
       # is run as: python3 -I - URL SHA256 VERSION ROOT < crew-node.py inside a
       # one-shot crew container. It downloads with curl, hashes the tarball,
       # refuses it on any mismatch, checks every tar member before it extracts
@@ -1400,6 +1441,219 @@ Resources:
       AWS::CloudFormation::Init:
         config:
           files:
+            /usr/local/bin/crew-migrate.py:
+              mode: '000644'
+              owner: root
+              group: root
+              content: |
+                # crew-migrate.py: move Crew's own state from the data-home root into .kiro/crew (layout C).
+                # Host-side, run before the gateway starts. Python 3.9 compatible. Never copies: os.rename only.
+                import argparse, fnmatch, json, os, sys, time
+
+                MARK, JOURNAL, SENTINEL = '.crew-layout', '.crew-migrating', '.crew-data-home'
+                # HOME-level or host-level entries that stay at the root.
+                STAY = set('.crew-data-home .crew-layout .crew-migrating .kiro .node .npm-packages xdg-data lost+found'.split())
+                # Crew state, derived from kiro_crew 0.14.2 (config/paths.py, sandbox_leaves.py, sandbox_precreate.py,
+                # security/paths_lists.py and every config_dir()/data_home() join in the package) plus what the template seeds.
+                MOVE = set("""
+                .crons.lock .env .kiro_cli_binary_trust.json .kiro_cli_setup_complete
+                .legacy-mount-source-residue-swept .local_secret .migrations .settings_seeds.lock .vault
+                admission_policy.json agent-ipc agent.json agent_model_state.json agent_model_state.json.lock
+                agentcore-inbound app-adoption app-agent-launch app-git-checkouts app-record-locks app-sources
+                app_backend_locks app_backends.pids.json appearance-library apps artifacts audit.log
+                auth-store-staging autonudge.json aws-control-staging aws-handout aws_service_consent.json
+                backup backups bg-runtime browser-engine browser-harness browser-harness-ipc
+                browser-mode-enabled browser-profile browser-recordings cache channel channels
+                chat_steering_off.json cli_chat_runs.json cloud.json cloud_launch_state.json coder computer-use
+                computer_use.json config-provenance config.json config.local.json connected-computers-key.lock
+                connections connections-tool-aliases.json credential_redaction.json crew-log
+                crew-mode-conductor.json crew-oauth-bridge crew-panels crew-teams cron-history cron-running
+                crons crons.json dashboard-snapshots decisions decisions_consent.json denied_commands.json
+                dependency-ledger.json deploy deploy-staging dev diag diagnostics display-verdicts engines
+                extras favorite_projects.json feature-videos feature_videos_state.json gateway.lock gateway.log
+                gateway_id goal-stop history hooks.json host-exec-grants imessage_cursor.json import-staging
+                imports inbound-spool instances.json kas kas-mcp-launch kept-grants kirocrew-bin ledger
+                lessons.jsonl live-target-staging live_target.json login logs managed-env market-registries
+                market-staging mates mcp mcp-apps mcp-gateway mcp-launch-approvals mcp-resource-subscriptions
+                mcp.json mcp_body_fields.json mcp_spill md-notebook-staging member-memory-bindings
+                member-records members memory.db memory.faiss memory_index.db memory_provider_bench
+                memory_provider_consent.json memory_provider_migrations memory_stores metrics microvm_crews.json
+                models node-bin-dir notification_settings.json notifications.jsonl oauth_endpoints.json
+                ops_mission_control_policy.json ops_mission_control_secrets.json outbox panel-dismissals
+                panel-templates pi-gate pinned-order pods policy_cache profiles project_dir
+                project_hooks_consent.json prompt.md prompts quarantined-clones recent_projects.json
+                redaction-allow refresh_chains.json registry_trust.json relay released-sessions
+                remote-control-notice.json routing run scratch screenshots secret-request-policy
+                security-conductor security_events.d security_events.jsonl security_policy.json seed-provenance
+                sel_hmac.key session-tokens session_map.json sessions settings_seeds.json
+                shared_crew_preview.json skill-projection skills slack-channels.cache.json snapshots
+                ssh_auth_sock_consent.json staging subagents tag-grants tasks telemetry_salt
+                template-mcp-additions themes tips_state.json tmp token_signing.key traces trash trust
+                ui-prefs.json update-staging update_next_start.json uploads usage vaults venv venvs
+                vouched-executions watch web-push webhooks whatsapp work work-ledger workflow_library workflows
+                workspace workspace_dir worktree-leftovers yolo_ack.json
+                """.split())
+                PATTERNS = ('workspace-*', 'memory.db*', 'memory_index.db*', 'memory.faiss*', 'session_pid_*',
+                            'config.json.*', 'config.local.json.*', '.config.json.*')
+
+
+                def log(*a):
+                    print('crew-migrate:', *a, flush=True)
+
+
+                def fatal(msg):
+                    log('FATAL:', msg)
+                    try:
+                        with open('/dev/console', 'w') as c:
+                            c.write('crew-migrate: ' + msg + '\n')
+                    except OSError:
+                        pass
+
+
+                def classify(name, isdir, move, stay):
+                    if name in stay or name in STAY:
+                        return 'stay'
+                    if name in move or name in MOVE or any(fnmatch.fnmatchcase(name, p) for p in PATTERNS):
+                        return 'move'
+                    if name.startswith('.'):
+                        return 'left'
+                    # A plain file at the root is Crew's: nothing else wrote to HOME there. An unknown directory is not
+                    # guessed (a project or a tool could have made it), so it stops the move until a person decides.
+                    return 'unknown' if isdir else 'move'
+
+
+                def plan_for(entries, move, stay):
+                    p = {'move': [], 'stay': [], 'left': [], 'unknown': []}
+                    for n, d in sorted(entries):
+                        p[classify(n, d, move, stay)].append(n)
+                    return p
+
+
+                def empty_dir(p):
+                    return os.path.isdir(p) and not os.path.islink(p) and not os.listdir(p)
+
+
+                def write_json(path, obj):
+                    tmp = path + '.tmp'
+                    with open(tmp, 'w') as f:
+                        json.dump(obj, f)
+                        f.write('\n')
+                    os.rename(tmp, path)
+
+
+                def rollback(root, crew, dry):
+                    names = sorted(os.listdir(crew)) if os.path.isdir(crew) else []
+                    clash = [n for n in names if os.path.lexists(os.path.join(root, n))]
+                    if clash:
+                        fatal('rollback refused, these exist at the root and in .kiro/crew: ' + ' '.join(clash))
+                        return 3
+                    log('rollback: %d entries from .kiro/crew back to the root%s' % (len(names), ' (dry run)' if dry else ''))
+                    if dry:
+                        for n in names:
+                            log('would move back', n)
+                        return 0
+                    for n in names:
+                        os.rename(os.path.join(crew, n), os.path.join(root, n))
+                        log('moved back', n)
+                    for f in (MARK, JOURNAL):
+                        if os.path.lexists(os.path.join(root, f)):
+                            os.unlink(os.path.join(root, f))
+                    try:
+                        os.rmdir(crew)
+                    except OSError:
+                        pass
+                    log('rollback done; the marker is removed, so the next run migrates again')
+                    return 0
+
+
+                def main(argv):
+                    ap = argparse.ArgumentParser()
+                    ap.add_argument('--root', default='/mnt/crewhome')
+                    ap.add_argument('--dry-run', action='store_true')
+                    ap.add_argument('--rollback', action='store_true')
+                    ap.add_argument('--move', action='append', default=[], help='treat NAME as crew state')
+                    ap.add_argument('--stay', action='append', default=[], help='leave NAME at the root')
+                    ap.add_argument('--names', help='classify an "ls -Ap" listing from this file (- is stdin), directories end in /; touches nothing')
+                    a = ap.parse_args(argv)
+                    move, stay = set(a.move), set(a.stay)
+                    if a.names:
+                        text = sys.stdin.read() if a.names == '-' else open(a.names).read()
+                        p = plan_for([(x.rstrip('/'), x.endswith('/')) for x in text.split() if x not in ('./', '../')], move, stay)
+                        for k in ('move', 'stay', 'left', 'unknown'):
+                            log('%s (%d): %s' % (k, len(p[k]), ' '.join(p[k])))
+                        return 2 if p['unknown'] else 0
+                    root = a.root.rstrip('/') or '/'
+                    crew = os.path.join(root, '.kiro', 'crew')
+                    if not os.path.ismount(root) and os.environ.get('CREW_MIGRATE_ALLOW_UNMOUNTED') != '1':
+                        fatal('%s is not a mount; not migrating' % root)
+                        return 1
+                    if not os.path.isfile(os.path.join(root, SENTINEL)):
+                        fatal('no %s in %s: not a Crew data home' % (SENTINEL, root))
+                        return 1
+                    if a.rollback:
+                        return rollback(root, crew, a.dry_run)
+                    p = plan_for([(n, os.path.isdir(os.path.join(root, n)) and not os.path.islink(os.path.join(root, n)))
+                                  for n in os.listdir(root)], move, stay)
+                    migrated = os.path.lexists(os.path.join(root, MARK)) and not os.path.lexists(os.path.join(root, JOURNAL))
+                    if migrated:
+                        if p['move'] or p['unknown']:
+                            log('WARNING: already migrated, yet crew-like entries sit at the root: %s' % ' '.join(p['move'] + p['unknown']))
+                            log('WARNING: run crew-migrate.py --dry-run to look; --rollback undoes the migration')
+                        else:
+                            log('already migrated; nothing to do')
+                        return 0
+                    if p['left']:
+                        log('left at the root (HOME-level, not crew state): ' + ' '.join(p['left']))
+                    if p['unknown']:
+                        fatal('unrecognised entries at the root, nothing was moved: %s. Re-run by hand with --move NAME '
+                              '(crew state) or --stay NAME (leave it) for each' % ' '.join(p['unknown']))
+                        return 2
+                    clash = [n for n in p['move'] if os.path.lexists(os.path.join(crew, n)) and not empty_dir(os.path.join(crew, n))]
+                    if clash:
+                        fatal('both the root and .kiro/crew hold: %s. Nothing was moved; look at them by hand' % ' '.join(clash))
+                        return 3
+                    log('plan: move %d entries into .kiro/crew, stay %s%s' % (len(p['move']), ' '.join(p['stay']) or '-',
+                                                                              ' (dry run)' if a.dry_run else ''))
+                    if a.dry_run:
+                        for n in p['move']:
+                            log('would move', n)
+                        return 0
+                    try:
+                        os.makedirs(os.path.join(root, '.kiro'), mode=0o755, exist_ok=True)
+                        os.makedirs(crew, mode=0o700, exist_ok=True)
+                        os.chmod(crew, 0o700)
+                    except OSError as e:
+                        fatal('cannot create %s: %s' % (crew, e))
+                        return 1
+                    done = []
+                    jp = os.path.join(root, JOURNAL)
+                    try:
+                        if os.path.lexists(jp):
+                            done = json.load(open(jp)).get('moved', [])
+                        write_json(jp, {'started': int(time.time()), 'moved': sorted(set(done) | set(p['move']))})
+                        for n in p['move']:
+                            src, dst = os.path.join(root, n), os.path.join(crew, n)
+                            if empty_dir(dst):
+                                os.rmdir(dst)
+                            t0 = time.time()
+                            os.rename(src, dst)
+                            log('moved %s (%.2fs)' % (n, time.time() - t0))
+                    except OSError as e:
+                        fatal('move failed (%s); the journal %s stays, the next run resumes' % (e, JOURNAL))
+                        return 4
+                    bad = [n for n in p['move'] if os.path.lexists(os.path.join(root, n)) or not os.path.lexists(os.path.join(crew, n))]
+                    if bad:
+                        fatal('after the move these are wrong: ' + ' '.join(bad))
+                        return 4
+                    write_json(os.path.join(root, MARK), {'layout': 'c', 'when': int(time.time()),
+                                                          'moved': sorted(set(done) | set(p['move'])), 'left': p['left']})
+                    os.unlink(jp)
+                    log('migrated %d entries into .kiro/crew (%d earlier); layout marker written' % (len(p['move']), len(done)))
+                    return 0
+
+
+                if __name__ == '__main__':
+                    sys.exit(main(sys.argv[1:]))
             /usr/local/bin/crew-node.py:
               mode: '000644'
               owner: root
@@ -1529,15 +1783,17 @@ Resources:
         # --- before: if [ ! -f "\$SENTINEL" ]; then
         # Distinguish a legitimate first boot from a broken or partial mount.
         # --- before: mkdir -p "\$MOUNT/xdg-data"
-        # kiro-cli's credential store lives OUTSIDE the data home on purpose.
-        # Crew hides its own data home from the sandboxed CLI it probes and
-        # from ACP agent sessions. Because this deployment sets
-        # KIROCREW_HOME to the whole home directory, a credential store at
-        # the default ~/.local/share/kiro-cli would be hidden too - the CLI
-        # then cannot see its own login, so `whoami` reports "Not logged in"
-        # and both the setup gate and every agent turn fail while an
-        # unsandboxed `kiro-cli whoami` succeeds. Same storage, different
-        # container path, so the hide does not cover it.
+        # kiro-cli's credential store lives OUTSIDE the crew home, at
+        # XDG_DATA_HOME=/xdg-data (host: $MOUNT/xdg-data), and stays there. It
+        # was put there when KIROCREW_HOME was HOME itself: Crew hides its own
+        # data home from the sandboxed CLI it probes and from ACP agent
+        # sessions, so a store at the default ~/.local/share/kiro-cli was hidden
+        # too and `whoami` reported "Not logged in" under the sandbox. With the
+        # standard layout (KIROCREW_HOME=/home/kirocrew/.kiro/crew) only
+        # ~/.kiro/crew is hidden and ~/.local/share/kiro-cli would be visible
+        # again, so the redirect is no longer needed. It is kept because it is
+        # where the existing sign-in lives: dropping it costs a re-login for no
+        # gain. Same storage, different container path.
         # --- before: cat >/etc/systemd/system/crew-secrets.service <<'UNIT'
         # -------------------------------------------------------- 2. secrets
         # --- before: if v=\$(aws secretsmanager get-secret-value --region ${AWS::Region} \
@@ -1604,6 +1860,16 @@ Resources:
         # so a seed that cannot run must stop the start. It refuses when the data
         # home is not mounted, so it cannot seed the root volume under the mount.
         # systemd retries every 10 s (Restart=always), so a slow mount heals.
+        # Everything Crew owns is seeded under CH=$MOUNT/.kiro/crew (the layout
+        # moved there, see the migration note at the gateway unit); the unit runs
+        # crew-migrate.py first, which creates that directory. One thing is not
+        # Crew's own: $MOUNT/.kiro/settings/mcp.json, the global MCP registry
+        # that the agent sandbox binds read-only. Crew publishes its empty
+        # {"mcpServers": {}} by hard link (sandbox_seals._publish_empty_ceiling),
+        # which S3 Files refuses, so the log said "could not create
+        # /home/kirocrew/.kiro/settings/mcp.json to seal it read-only" at every
+        # sandboxed spawn. The layout change does not cure that; this seed does,
+        # with the exact bytes Crew would write, and only when the file is absent.
         # No dollar-brace in this script: this block goes through Fn::Sub.
         # --- before: publish() {
         # publish TARGET: move the staged file into place, never overwriting.
@@ -1662,14 +1928,15 @@ Resources:
         # NodeVersionNeedsHash stops an unknown version without NodeSha256 at
         # change-set time, with a message that says what to set.
         # --- before: if [ -n '${ExtraNpmPackages}' ]; then
-        # crew-node.py is the one script too big for the UserData limit, so it is
-        # written by cfn-init from the LaunchTemplate's AWS::CloudFormation::Init
-        # metadata (see there). Only when the list is not empty, so an empty list
-        # adds no boot-time dependency. aws-cfn-bootstrap is installed when
-        # absent. The whole step is wrapped in { ...; } || echo so that a failure
-        # (no package, no route to the CloudFormation API, no permission) is one
-        # warning and the boot goes on: crew-npm.sh then logs that crew-node.py
-        # is missing and the gateway starts without the packages. Everything
+        # crew-migrate.py and crew-node.py are too big for the UserData limit, so
+        # they are written by cfn-init from the LaunchTemplate's
+        # AWS::CloudFormation::Init metadata (see there). It runs at EVERY boot
+        # now (the migration needs crew-migrate.py before the gateway's first
+        # start), three tries 10 s apart, aws-cfn-bootstrap installed when
+        # absent. A failure is one warning and the boot goes on: the unit line
+        # that runs the migration retries cfn-init itself until the layout
+        # marker exists, and crew-npm.sh logs that crew-node.py is missing and
+        # the gateway starts without the packages. Everything
         # else a host needs to start never depends on cfn-init.
         # --- before: cat >/usr/local/bin/crew-npm.sh <<'SCRIPT'
         # crew-npm.sh runs one-shot containers (same image digest, seccomp
@@ -1726,6 +1993,24 @@ Resources:
         # crew-config.sh runs a container before the gateway, so the first boot
         # pulls the image inside the pre-start phase. systemd's default 90 s
         # start timeout is too short for that on a slow egress path.
+        # --- before: ExecStartPre=/bin/sh -c 'test -e $MOUNT/.crew-layout
+        # Layout migration, first and fatal. The marker file is the whole test:
+        # present, the line is a no-op and needs neither cfn-init nor the script;
+        # absent, it makes sure crew-migrate.py exists (cfn-init again if boot's
+        # three tries failed), then runs it. Its exit status is the line's, so a
+        # failed or refused migration keeps docker, the seed and the gateway from
+        # starting on a half-moved data home; the unit retries every 10 s and the
+        # script resumes. Plain 'sh -c' with one quoted word keeps systemd from
+        # splitting it; $MOUNT is filled in by the shell that writes the unit.
+        # On a stack update: WaitOnResourceSignals is false, so a gateway that
+        # stays down here never rolls the stack back to the old template (an old
+        # host on a moved data home would start a second, empty crew at the root).
+        # Rollback means: stop the gateway, crew-migrate.py --rollback, then
+        # deploy the old template (runbook).
+        # --- before: -e KIROCREW_HOME=/home/kirocrew/.kiro/crew
+        # Crew's own state, in the standard place. Not /home/kirocrew: HOME is
+        # not allowed as a managed root (see the S3 Files note above). The
+        # one-shot containers (crew-config.sh, crew-npm.sh) pass the same value.
         # --- before: -e KIROCREW_NODE_BIN_DIR=/home/kirocrew/.node/current/bin
         # Registers the downloaded Node for Crew. This is the operator override
         # that kiro_crew.env.augmented_path reads on every call: it lists the
@@ -1886,8 +2171,9 @@ Resources:
               set -eu
               umask 077
               MOUNT=/mnt/crewhome
-              STAGE="$MOUNT/auth-store-staging"
-              REF="$MOUNT/config.json"
+              CH=$MOUNT/.kiro/crew
+              STAGE="$CH/auth-store-staging"
+              REF="$CH/config.json"
               mountpoint -q "$MOUNT" || { echo "FATAL: $MOUNT is not mounted; not seeding"; exit 1; }
               mkdir -p -m 700 "$STAGE"
               TMP="$STAGE/.seed.$$"
@@ -1901,7 +2187,7 @@ Resources:
                 [ -e "$1" ] || { echo "FATAL: could not publish $1"; exit 1; }
               }
 
-              K="$MOUNT/token_signing.key"
+              K="$CH/token_signing.key"
               if [ -e "$K" ] || [ -L "$K" ]; then
                 if [ "$(stat -c %s "$K")" -lt 32 ]; then
                   echo "FATAL: $K is shorter than 32 bytes; Crew refuses to start on it. Remove it by hand."
@@ -1922,7 +2208,7 @@ Resources:
                   credential_redaction.json mcp_body_fields.json settings_seeds.json \
                   registry_trust.json config.json config.local.json cloud.json \
                   agent_model_state.json agent_model_state.json.lock; do
-                P="$MOUNT/$leaf"
+                P="$CH/$leaf"
                 if [ -e "$P" ] || [ -L "$P" ]; then continue; fi
                 printf '{}\n' > "$TMP"
                 publish "$P"
@@ -1930,15 +2216,15 @@ Resources:
               done
 
               mk() {
-                [ -d "$MOUNT/$1" ] && return 0
-                mkdir -m "$2" "$MOUNT/$1"
-                if [ -e "$REF" ]; then chown --reference="$REF" "$MOUNT/$1" 2>/dev/null || true; fi
+                [ -d "$CH/$1" ] && return 0
+                mkdir -m "$2" "$CH/$1"
+                if [ -e "$REF" ]; then chown --reference="$REF" "$CH/$1" 2>/dev/null || true; fi
                 echo "made dir $1"
               }
               seed() {
-                if [ -e "$MOUNT/$1" ] || [ -L "$MOUNT/$1" ]; then return 0; fi
+                if [ -e "$CH/$1" ] || [ -L "$CH/$1" ]; then return 0; fi
                 printf -- "$2" > "$TMP"
-                publish "$MOUNT/$1"
+                publish "$CH/$1"
                 echo "seeded $1"
               }
               mk md-notebook-staging 0700
@@ -1951,6 +2237,9 @@ Resources:
                 seed "$d/settings.json" '{}\n'
               done
               seed live_target.json '{\n  "checkout": null\n}\n'
+              S=$MOUNT/.kiro/settings
+              mkdir -p -m 700 "$S"
+              [ -e "$S/mcp.json" ] || { printf '{\n  "mcpServers": {}\n}\n' > "$TMP"; publish "$S/mcp.json"; echo "seeded .kiro/settings/mcp.json"; }
               SCRIPT
               chmod +x /usr/local/bin/crew-seed.sh
 
@@ -1967,7 +2256,7 @@ Resources:
                 docker run --rm --entrypoint /usr/local/bin/kirocrew \
                   --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \
                   -v "$MOUNT:/home/kirocrew" \
-                  -e KIROCREW_HOME=/home/kirocrew \
+                  -e KIROCREW_HOME=/home/kirocrew/.kiro/crew \
                   ghcr.io/kirodotdev/kirocrew@${ContainerImageDigest} "$@"
               }
               rc=0
@@ -1985,9 +2274,10 @@ Resources:
 
               mkdir -p /etc/crew
               ( umask 077; printf 'CREW_NPM_PACKAGES=%s\nCREW_NODE_VERSION=%s\nCREW_NODE_SHA256=%s\n' '${ExtraNpmPackages}' '${NodeVersion}' '${NodeSha256Resolved}' >/etc/crew/crew.env )
-              if [ -n '${ExtraNpmPackages}' ]; then
-                { [ -x /opt/aws/bin/cfn-init ] || dnf -y install aws-cfn-bootstrap; /opt/aws/bin/cfn-init -s ${AWS::StackName} -r LaunchTemplate --region ${AWS::Region}; } || echo "WARNING: cfn-init failed, so crew-node.py is missing and Node cannot be installed"
-              fi
+              [ -x /opt/aws/bin/cfn-init ] || dnf -y install aws-cfn-bootstrap || true
+              cfn=0
+              for _ in 1 2 3; do /opt/aws/bin/cfn-init -s ${AWS::StackName} -r LaunchTemplate --region ${AWS::Region} && { cfn=1; break; }; sleep 10; done
+              [ "$cfn" = "1" ] || echo "WARNING: cfn-init failed, so crew-migrate.py and crew-node.py are missing"
 
               cat >/usr/local/bin/crew-npm.sh <<'SCRIPT'
               #!/bin/bash
@@ -2032,7 +2322,7 @@ Resources:
               echo "installing npm packages into the data home: $*"
               timeout 480 docker run --rm --entrypoint npm $SEC \
                 -v "$MOUNT:/home/kirocrew" \
-                -e KIROCREW_HOME=/home/kirocrew \
+                -e KIROCREW_HOME=/home/kirocrew/.kiro/crew \
                 -e PATH=/home/kirocrew/.node/current/bin:/usr/local/bin:/usr/bin:/bin \
                 "$IMG" install -g --prefix /home/kirocrew/.npm-packages \
                 --cache /tmp/npm-cache --ignore-scripts --no-audit --no-fund "$@"
@@ -2052,6 +2342,7 @@ Resources:
               RestartSec=10
               TimeoutStartSec=900
               ExecStartPre=-/usr/bin/docker rm -f crew
+              ExecStartPre=/bin/sh -c 'test -e $MOUNT/.crew-layout || { test -s /usr/local/bin/crew-migrate.py || /opt/aws/bin/cfn-init -s ${AWS::StackName} -r LaunchTemplate --region ${AWS::Region}; exec /usr/bin/python3 /usr/local/bin/crew-migrate.py; }'
               ExecStartPre=/usr/local/bin/crew-seed.sh
               ExecStartPre=-/usr/local/bin/crew-config.sh
               ExecStartPre=/usr/bin/test -s /etc/crew/kirocrew-seccomp.json
@@ -2067,7 +2358,7 @@ Resources:
                 -v $MOUNT:/home/kirocrew \\
                 -v $MOUNT/xdg-data:/xdg-data \\
                 --env-file /etc/crew/channels.env \\
-                -e KIROCREW_HOME=/home/kirocrew \\
+                -e KIROCREW_HOME=/home/kirocrew/.kiro/crew \\
                 -e XDG_DATA_HOME=/xdg-data \\
                 -e KIROCREW_BIND=0.0.0.0 ${CorsSpec} \\
                 -e KIROCREW_NODE_BIN_DIR=/home/kirocrew/.node/current/bin \\

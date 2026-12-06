@@ -136,6 +136,12 @@ Its data home is an S3-backed filesystem mounted over NFS, so memories, conversa
 definitions, skills and the signed-in CLI credential store all live in a versioned S3 bucket rather
 than on the instance. Boot is four systemd units in order: mount the data home, fetch secrets with
 the instance role, start the Gateway, start a health timer that publishes three CloudWatch metrics.
+The mount is the container user's HOME (`/mnt/crewhome` on the host, `/home/kirocrew` in the container)
+and Crew's own state is in the standard place under it, `KIROCREW_HOME=/home/kirocrew/.kiro/crew`; the
+Node.js and npm packages of `ExtraNpmPackages`, kiro-cli's own `~/.kiro` tree and the kiro-cli sign-in
+(`xdg-data`) sit beside it. A data home from an older template (Crew state at the mount root) is moved
+into place once, by `crew-migrate.py`, before the Gateway's first start (see `runbook.md`, "Data home
+layout and the one-time migration").
 
 Because nothing durable is on the instance, the Auto Scaling group can replace it freely. The group
 is fixed at one instance — the data home is SQLite, so a second writer is not safe — and exists

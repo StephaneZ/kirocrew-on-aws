@@ -89,9 +89,10 @@ self._crew_hidden_dirs = tuple(dict.fromkeys(
 Upstream assumes the data home and the credential store are different trees: Crew in
 `~/.kiro/crew/`, kiro-cli in `~/.local/share/kiro-cli/`. Hiding one leaves the other visible.
 
-This deployment sets `KIROCREW_HOME=/home/kirocrew` — the **whole home** — so `_data_home` and
-`$HOME` are the same path, and the hide swallows `~/.local/share/kiro-cli` with it. The
-credential store becomes invisible to exactly the two callers that need it.
+Until the standard layout (below) this deployment set `KIROCREW_HOME=/home/kirocrew` — the **whole
+home** — so `_data_home` and `$HOME` were the same path, and the hide swallowed
+`~/.local/share/kiro-cli` with it. The credential store became invisible to exactly the two callers
+that need it.
 
 The symptom is deeply misleading:
 
@@ -126,9 +127,10 @@ sudo docker exec crew sh -c 'XDG_DATA_HOME=/tmp/nope kiro-cli whoami'   # → "N
 **Changing `XDG_DATA_HOME` relocates the credential store, so it costs one re-login.** That is
 a one-time cost, not a recurring one — the store persists from then on.
 
-The alternative fix is to adopt upstream's layout (`KIROCREW_HOME=/home/kirocrew/.kiro/crew`),
-which is more conventional but requires migrating a live data home including SQLite databases.
-Not worth it once the path split is in place.
+The template now also uses upstream's layout (`KIROCREW_HOME=/home/kirocrew/.kiro/crew`, see "Data
+home layout and the one-time migration"), so only `~/.kiro/crew` is hidden and
+`~/.local/share/kiro-cli` would be visible again. `/xdg-data` is kept anyway, because that is where the
+existing sign-in lives and dropping it costs a re-login for nothing.
 
 ### The setup wizard's commands need a `docker exec` prefix
 
@@ -229,7 +231,7 @@ On a live host, without a stack update (neither key needs a restart):
 ```
 sudo docker run --rm --entrypoint /usr/local/bin/kirocrew \
   --security-opt seccomp=/etc/crew/kirocrew-seccomp.json \
-  -v /mnt/crewhome:/home/kirocrew -e KIROCREW_HOME=/home/kirocrew \
+  -v /mnt/crewhome:/home/kirocrew -e KIROCREW_HOME=/home/kirocrew/.kiro/crew \
   ghcr.io/kirodotdev/kirocrew@<ContainerImageDigest> \
   config set agent.kas_sso_start_url https://<portal>.awsapps.com/start
 # same again with: config set agent.kas_sso_region us-east-1
@@ -408,12 +410,82 @@ Missing egress produces a *timeout* rather than a refusal, because the packets a
 rather than rejected — which is why the symptom is a five-second hang and then a 500, and why
 it looks like an application fault when it is a network one.
 
+## Data home layout and the one-time migration
+
+**Layout.** The S3 Files mount is the container user's HOME: `/mnt/crewhome` on the host,
+`/home/kirocrew` in the container. Crew's own state lives in the standard place under it:
+
+| What | Host path | Container path |
+|---|---|---|
+| Crew state (`KIROCREW_HOME`): `config.json`, `token_signing.key`, `members/`, `memory_stores/`, `memory.db*`, `workspace*/`, `logs/`, the seeded files | `/mnt/crewhome/.kiro/crew` | `/home/kirocrew/.kiro/crew` |
+| Mount sentinel, layout marker | `/mnt/crewhome/.crew-data-home`, `.crew-layout` | same names under `/home/kirocrew` |
+| kiro-cli's own tree (`settings/`, `agents/`, `sessions/`) | `/mnt/crewhome/.kiro` (beside `crew/`) | `/home/kirocrew/.kiro` |
+| kiro-cli sign-in (`XDG_DATA_HOME`) | `/mnt/crewhome/xdg-data` | `/xdg-data` |
+| Node.js and npm packages (`ExtraNpmPackages`) | `/mnt/crewhome/.node`, `.npm-packages` | `/home/kirocrew/.node`, `.npm-packages` |
+| Agent login dirs and dotfiles (`.aws`, `.claude`, `.codex`, `.config`, `.cache`, `.local`, `.ssh`) | `/mnt/crewhome/.<name>` | `/home/kirocrew/.<name>` |
+
+**Why.** With `KIROCREW_HOME=/home/kirocrew` Crew's data home *was* HOME. Crew 0.14.2 treats
+`KIROCREW_HOME`, `~/.kiro/crew` and `~/.kirocrew` as managed roots and refuses any file inside one that is
+not in a workspace, and it scans `~/.kiro/steering` for global steering, so HOME itself was refused and
+every member (Bot) chat failed with `_ManagedEssentialSourceError: Essential source /home/kirocrew:
+managed memory/member state cannot be a project resource`. In the standard layout HOME is outside the
+managed root. (Crew also treats a `KIROCREW_HOME` that equals `~/.kiro/crew` as the default home, which
+lets it write agent specs into the shared `~/.kiro/agents`, now on the mount.)
+
+**The migration.** `/usr/local/bin/crew-migrate.py` (written by cfn-init from the LaunchTemplate's Init
+metadata) is the first `ExecStartPre` of `crew-gateway.service`, with no `-`, so a failed or refused move
+stops the Gateway. It renames Crew's entries from the mount root into `.kiro/crew` (rename only: S3 Files
+has no hard links, never `cp -l` or `rsync --link`), leaves HOME-level names where they are, then writes the
+marker `/mnt/crewhome/.crew-layout`. The unit line skips the script once the marker exists, so a migrated
+host starts without cfn-init. It handles three cases: an old data home (moves), an empty mount (creates
+`.kiro/crew`, writes the marker), a migrated one (no-op; warns if Crew-like names reappear at the root).
+
+- **What moves**: names on the script's allowlist (every top-level name Crew 0.14.2 creates, plus
+  `workspace-*`, `memory.db*`, `config.json.*` and a few more patterns) and any plain non-dot file at the
+  root. **What stays**: `.crew-data-home`, `.crew-layout`, `.kiro`, `.node`, `.npm-packages`, `xdg-data`, and
+  any other dot-name (`.ssh`, `.aws`, `.claude` ...), which are logged as "left at the root".
+- **What stops it**: a non-dot *directory* it does not know. Exit 2, nothing moved, the journal says
+  which. A clash (the same name in both places, non-empty) is exit 3, nothing moved. A directory it
+  cannot create is exit 1. A failure in the middle (exit 4) leaves `/mnt/crewhome/.crew-migrating`
+  and the next start resumes.
+
+Run these on the host (`sudo`), with the Gateway stopped for anything that changes data:
+
+```bash
+sudo python3 /usr/local/bin/crew-migrate.py --dry-run          # what it would do; changes nothing
+sudo python3 /usr/local/bin/crew-migrate.py --move NAME --stay OTHER   # by hand, once, for unknown directories
+sudo python3 /usr/local/bin/crew-migrate.py --rollback         # everything in .kiro/crew back to the root
+sudo journalctl -u crew-gateway.service | grep crew-migrate    # what it did
+ls -Ap /mnt/crewhome | sudo python3 /usr/local/bin/crew-migrate.py --names -   # sort a listing, touch nothing
+```
+
+**Rollback to the old template.** The old template starts Crew at the mount root: if the data is still in
+`.kiro/crew` it would create a second, empty crew there. So, in this order: `sudo systemctl stop
+crew-gateway.service`, `sudo python3 /usr/local/bin/crew-migrate.py --rollback` (exit 0), then deploy the old
+template. `WaitOnResourceSignals` is false, so a Gateway that stays down never rolls the stack back by
+itself. If an old host already started on a migrated data home, stop it, delete what it created at the
+root (it is new and empty), and run the rollback.
+
+**Check after a deploy**
+
+```bash
+sudo ls -la /mnt/crewhome /mnt/crewhome/.kiro/crew | head -80   # root: dotfiles, .kiro, xdg-data; crew state under .kiro/crew
+sudo cat /mnt/crewhome/.crew-layout                             # {"layout": "c", "moved": [...]}
+sudo journalctl -u crew-gateway.service | grep -c _ManagedEssentialSourceError    # 0
+```
+
+Unknown to this document: how long renaming large directories takes on S3 Files (each rename is logged with
+its time), and S3's own cost of re-exporting renamed objects (watch `PendingExportsAlarm`).
+
 ## Why the host seeds files (S3 Files has no hard links)
 
 S3 Files answers `link(2)` with errno 31 (EMLINK; some paths show 524). Crew publishes a few
 files by hard link and only treats EPERM, 95 and ENOSYS as "no hard links here", so on this mount
 it retries and gives up. Plain write plus rename works. Before each start,
 `/usr/local/bin/crew-seed.sh` (`ExecStartPre`, no leading `-`) creates what Crew could not:
+
+All paths below are inside the crew home, `/mnt/crewhome/.kiro/crew` on the host
+(`/home/kirocrew/.kiro/crew` in the container), except the last item.
 
 - `token_signing.key`: 32 random bytes, only when absent.
 - 24 small files that hold `{}` and a newline, only when absent (the list mirrors Crew 0.14.2's
@@ -427,6 +499,12 @@ it retries and gives up. Plain write plus rename works. Before each start,
   `pat` (0 bytes), `vaults.json` (`[]` and a newline, 3 bytes), `settings.json` (`{}` and a newline,
   3 bytes). Then `live_target.json` in the data home: exactly 23 bytes,
   `{`, newline, two spaces, `"checkout": null`, newline, `}`, newline.
+- `/mnt/crewhome/.kiro/settings/mcp.json` (`/home/kirocrew/.kiro/settings/mcp.json`), only when absent:
+  `{`, newline, two spaces, `"mcpServers": {}`, newline, `}`, newline, the exact bytes Crew's
+  `sandbox_seals._publish_empty_ceiling` writes for kiro-cli's global MCP registry. Crew publishes it
+  by hard link, so on this mount every sandboxed spawn logged `could not create
+  /home/kirocrew/.kiro/settings/mcp.json to seal it read-only` and left the registry unsealed. The
+  layout change alone does not fix that; this seed does.
 
 All files are mode 0600, owned like `config.json`. Link count must be 1: Crew refuses to start a
 sandboxed spawn on a mask target with more than one link, so never hard-link or copy these in with
@@ -456,7 +534,7 @@ this fault. Read the log and the files.
 **Verify** (SSM session on the host)
 
 ```bash
-sudo ls -l /mnt/crewhome/token_signing.key          # 32 bytes, owner-only
+sudo ls -l /mnt/crewhome/.kiro/crew/token_signing.key   # 32 bytes, owner-only
 sudo journalctl -u crew-gateway.service | grep crew-seed   # "seeded ..." on a fresh data home
 ```
 
@@ -489,8 +567,9 @@ on an ephemeral signing key. Then this section and `crew-seed.sh` can go.
 
 EC2 refuses launch-template user data over 16384 raw bytes, counted after `Fn::Sub` expands it
 (`InvalidUserData.Malformed`). `cfn-lint` and `validate-template` do not check it, so the update
-only fails midway and rolls back. The boot script is about 14000 bytes with the live parameters (14300 with the three agent
-CLI packages in `ExtraNpmPackages`). The Node unpacker, `crew-node.py`, is not in it: it lives in the LaunchTemplate's
+only fails midway and rolls back. The boot script is about 14500 bytes with the live parameters (14700 with the three agent
+CLI packages in `ExtraNpmPackages`). The Node unpacker, `crew-node.py`, and the layout migration,
+`crew-migrate.py`, are not in it: they live in the LaunchTemplate's
 `AWS::CloudFormation::Init` metadata, which has no such limit (an Init-only edit does not roll the host; bump
 `crew-generation` in the boot script to roll it).
 
@@ -618,8 +697,9 @@ Measured during verification; see `docs/storage-verification.md`.
   sudo systemctl stop crew-gateway.service
   ```
 
-- **`.local_secret` lives on the mount**, and therefore in the bucket, because
-  `KIROCREW_HOME` is the mount. A replacement host inherits it rather than regenerating it.
+- **`.local_secret` lives in the crew home**, and therefore in the bucket (key
+  `crew/.kiro/crew/.local_secret`; the access point roots the bucket prefix at `crew/`). A replacement host
+  inherits it rather than regenerating it.
 
 ## Secret rotation
 
