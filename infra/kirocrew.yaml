@@ -1403,8 +1403,11 @@ Resources:
       # --stay. Check the allowlist when ContainerImageDigest changes. Kept at
       # the root on purpose: .crew-data-home (the mount sentinel), .crew-layout,
       # .kiro (kiro-cli's own tree; crew goes inside it), .node, .npm-packages,
-      # xdg-data. Unknown dot-names (.ssh, .aws, .claude ...) stay and are
-      # logged. Order: plan,
+      # workplace (Crew's default workspace base, $HOME/workplace), xdg-data.
+      # Unknown dot-names (.ssh, .aws, .claude, .nfs* NFS leftovers ...) stay
+      # and are logged. A .kiro/crew/run that holds only gateway-*.home
+      # pointers (Crew rewrites or unlinks them at every start) is removed so
+      # the root's run can move in; anything else there is a clash. Order: plan,
       # check for clashes, write the journal .crew-migrating, rename each name,
       # verify, write the marker, delete the journal. A kill in between leaves
       # the journal, the unit has not started the gateway, and the next run
@@ -1452,7 +1455,8 @@ Resources:
 
                 MARK, JOURNAL, SENTINEL = '.crew-layout', '.crew-migrating', '.crew-data-home'
                 # HOME-level or host-level entries that stay at the root.
-                STAY = set('.crew-data-home .crew-layout .crew-migrating .kiro .node .npm-packages xdg-data lost+found'.split())
+                # workplace is Crew's default workspace base ($HOME/workplace/kirocrew-workspace), HOME-level.
+                STAY = set('.crew-data-home .crew-layout .crew-migrating .kiro .node .npm-packages workplace xdg-data lost+found'.split())
                 # Crew state, derived from kiro_crew 0.14.2 (config/paths.py, sandbox_leaves.py, sandbox_precreate.py,
                 # security/paths_lists.py and every config_dir()/data_home() join in the package) plus what the template seeds.
                 MOVE = set("""
@@ -1533,6 +1537,31 @@ Resources:
                     return os.path.isdir(p) and not os.path.islink(p) and not os.listdir(p)
 
 
+                def stale_pointers(p):
+                    # A run dir that holds only Crew's gateway-<port>.home pointer (and its .lock), which Crew rewrites or
+                    # unlinks at every start, plus NFS .nfs leftovers, is not state. Returns the pointer names or None.
+                    if not os.path.isdir(p) or os.path.islink(p):
+                        return None
+                    names = os.listdir(p)
+                    ok = all(fnmatch.fnmatchcase(n, 'gateway-*.home') or fnmatch.fnmatchcase(n, 'gateway-*.home.lock')
+                             or n.startswith('.nfs') for n in names)
+                    return [n for n in names if not n.startswith('.nfs')] if ok else None
+
+
+                def free_target(dst, root):
+                    # Make room for the root's run: drop the stale pointers, then the dir; if NFS leftovers keep it
+                    # from going, put it aside under .kiro (HOME level) instead.
+                    for n in stale_pointers(dst) or []:
+                        os.unlink(os.path.join(dst, n))
+                        log('removed stale', os.path.join('.kiro/crew', os.path.basename(dst), n))
+                    try:
+                        os.rmdir(dst)
+                    except OSError:
+                        aside = os.path.join(root, '.kiro', 'run.stale-%d' % int(time.time()))
+                        os.rename(dst, aside)
+                        log('set aside', dst, '->', aside)
+
+
                 def write_json(path, obj):
                     tmp = path + '.tmp'
                     with open(tmp, 'w') as f:
@@ -1542,7 +1571,7 @@ Resources:
 
 
                 def rollback(root, crew, dry):
-                    names = sorted(os.listdir(crew)) if os.path.isdir(crew) else []
+                    names = sorted(n for n in os.listdir(crew) if not n.startswith('.nfs')) if os.path.isdir(crew) else []
                     clash = [n for n in names if os.path.lexists(os.path.join(root, n))]
                     if clash:
                         fatal('rollback refused, these exist at the root and in .kiro/crew: ' + ' '.join(clash))
@@ -1608,7 +1637,8 @@ Resources:
                         fatal('unrecognised entries at the root, nothing was moved: %s. Re-run by hand with --move NAME '
                               '(crew state) or --stay NAME (leave it) for each' % ' '.join(p['unknown']))
                         return 2
-                    clash = [n for n in p['move'] if os.path.lexists(os.path.join(crew, n)) and not empty_dir(os.path.join(crew, n))]
+                    clash = [n for n in p['move'] if os.path.lexists(os.path.join(crew, n)) and not empty_dir(os.path.join(crew, n))
+                             and not (n == 'run' and stale_pointers(os.path.join(crew, n)) is not None)]
                     if clash:
                         fatal('both the root and .kiro/crew hold: %s. Nothing was moved; look at them by hand' % ' '.join(clash))
                         return 3
@@ -1616,6 +1646,9 @@ Resources:
                                                                               ' (dry run)' if a.dry_run else ''))
                     if a.dry_run:
                         for n in p['move']:
+                            if n == 'run':
+                                for s in stale_pointers(os.path.join(crew, n)) or []:
+                                    log('would remove stale', os.path.join('.kiro/crew/run', s))
                             log('would move', n)
                         return 0
                     try:
@@ -1633,7 +1666,9 @@ Resources:
                         write_json(jp, {'started': int(time.time()), 'moved': sorted(set(done) | set(p['move']))})
                         for n in p['move']:
                             src, dst = os.path.join(root, n), os.path.join(crew, n)
-                            if empty_dir(dst):
+                            if n == 'run' and os.path.lexists(dst):
+                                free_target(dst, root)
+                            elif empty_dir(dst):
                                 os.rmdir(dst)
                             t0 = time.time()
                             os.rename(src, dst)

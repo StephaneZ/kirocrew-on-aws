@@ -442,10 +442,15 @@ host starts without cfn-init. It handles three cases: an old data home (moves), 
 
 - **What moves**: names on the script's allowlist (every top-level name Crew 0.14.2 creates, plus
   `workspace-*`, `memory.db*`, `config.json.*` and a few more patterns) and any plain non-dot file at the
-  root. **What stays**: `.crew-data-home`, `.crew-layout`, `.kiro`, `.node`, `.npm-packages`, `xdg-data`, and
-  any other dot-name (`.ssh`, `.aws`, `.claude` ...), which are logged as "left at the root".
+  root. **What stays**: `.crew-data-home`, `.crew-layout`, `.kiro`, `.node`, `.npm-packages`, `workplace`
+  (Crew's default workspace base, `$HOME/workplace/kirocrew-workspace`, which follows `HOME`, not
+  `KIROCREW_HOME`), `xdg-data`, and any other dot-name (`.ssh`, `.aws`, `.claude`, the `.nfs*` NFS
+  leftovers ...), which are logged as "left at the root" and never moved.
 - **What stops it**: a non-dot *directory* it does not know. Exit 2, nothing moved, the journal says
-  which. A clash (the same name in both places, non-empty) is exit 3, nothing moved. A directory it
+  which. A clash (the same name in both places, non-empty) is exit 3, nothing moved. One exception: a
+  `.kiro/crew/run` that holds only `gateway-*.home` and `gateway-*.home.lock` (Crew's pointer to the
+  active home, rewritten or unlinked at every start; `.nfs*` leftovers are ignored) is removed so the
+  root's `run` can move in; any other file there is a clash. A directory it
   cannot create is exit 1. A failure in the middle (exit 4) leaves `/mnt/crewhome/.crew-migrating`
   and the next start resumes.
 
