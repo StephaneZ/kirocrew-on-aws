@@ -2928,10 +2928,59 @@ Resources:
             ManagedRuleGroupStatement:
               VendorName: AWS
               Name: AWSManagedRulesCommonRuleSet
+              # SizeRestrictions_QUERYSTRING (query over 2048 bytes) blocked the
+              # Atlassian MCP sign-in: its callback carries a signed code of about
+              # 3 KB. The rule is counted here and re-created below with the same
+              # limit everywhere except the one callback path.
+              RuleActionOverrides:
+                - Name: SizeRestrictions_QUERYSTRING
+                  ActionToUse: {Count: {}}
           VisibilityConfig:
             SampledRequestsEnabled: true
             CloudWatchMetricsEnabled: true
             MetricName: !Sub '${AWS::StackName}-common'
+        - Name: LongQueryStringExceptOAuthCallback
+          Priority: 2
+          Action: {Block: {}}
+          Statement:
+            AndStatement:
+              Statements:
+                - SizeConstraintStatement:
+                    FieldToMatch: {QueryString: {}}
+                    ComparisonOperator: GT
+                    Size: 2048
+                    TextTransformations: [{Priority: 0, Type: NONE}]
+                - NotStatement:
+                    Statement:
+                      ByteMatchStatement:
+                        FieldToMatch: {UriPath: {}}
+                        PositionalConstraint: EXACTLY
+                        SearchString: /api/connections/oauth/callback
+                        TextTransformations: [{Priority: 0, Type: NONE}]
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub '${AWS::StackName}-longquery'
+        - Name: OAuthCallbackQueryLimit
+          Priority: 3
+          Action: {Block: {}}
+          Statement:
+            AndStatement:
+              Statements:
+                - SizeConstraintStatement:
+                    FieldToMatch: {QueryString: {}}
+                    ComparisonOperator: GT
+                    Size: 7000
+                    TextTransformations: [{Priority: 0, Type: NONE}]
+                - ByteMatchStatement:
+                    FieldToMatch: {UriPath: {}}
+                    PositionalConstraint: EXACTLY
+                    SearchString: /api/connections/oauth/callback
+                    TextTransformations: [{Priority: 0, Type: NONE}]
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub '${AWS::StackName}-callbackquery'
       Tags:
         - {Key: Project, Value: kirocrew-on-aws}
         - {Key: Owner, Value: !Ref OwnerTag}
