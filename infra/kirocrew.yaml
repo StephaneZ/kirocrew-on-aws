@@ -26,6 +26,8 @@ Metadata:
         Parameters: [KiroSsoStartUrl, KiroSsoRegion]
       - Label: {default: Agent CLIs to pre-install (optional)}
         Parameters: [ExtraNpmPackages, NodeVersion, NodeSha256]
+      - Label: {default: Automatic dashboard sign-in (optional - OIDC front door only)}
+        Parameters: [AutoSignin, AutoSigninRedirect, AutoSigninAllowedEmails]
     ParameterLabels:
       AccessMode: {default: How humans reach the dashboard}
       NetworkMode: {default: Reuse an existing VPC or create one}
@@ -43,6 +45,9 @@ Metadata:
       ExtraNpmPackages: {default: npm packages to install on the data home (agent CLI adapters)}
       NodeVersion: {default: Node.js version downloaded for those packages}
       NodeSha256: {default: SHA-256 of that Node.js tarball (only for a version not pinned here)}
+      AutoSignin: {default: Run the sign-in bridge (adds /signin)}
+      AutoSigninRedirect: {default: Send visitors with no dashboard session to /signin}
+      AutoSigninAllowedEmails: {default: Optional extra allowlist of sign-in emails}
 
 Parameters:
 
@@ -406,7 +411,49 @@ Parameters:
       Empty uses the hash pinned in this template for NodeVersion. Required for
       any other NodeVersion. The host refuses a download whose hash differs.
 
+  AutoSignin:
+    Type: String
+    AllowedValues: ['off', 'on']
+    Default: 'off'
+    Description: >-
+      AuthProvider=oidc with AccessMode=front-door only. 'on' runs a small sign-in
+      bridge on the host and adds the ALB path /signin. A person who passed the
+      ALB sign-in and opens /signin lands in the dashboard with a session, with no
+      token pasted by hand. Everyone the ALB lets in becomes the dashboard owner.
+      Starts only after cfn-init runs on the host (next boot, or run it once by hand).
+
+  AutoSigninRedirect:
+    Type: String
+    AllowedValues: ['off', 'on']
+    Default: 'off'
+    Description: >-
+      Needs AutoSignin=on. 'on' sends a browser page load that has no dashboard
+      session cookie to /signin. Turn it on only after /signin works, because a
+      visitor with no session gets 503 while the bridge is down.
+
+  AutoSigninAllowedEmails:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Za-z0-9@._+,-]{0,500}$'
+    Description: >-
+      Optional. Comma-separated emails that may use /signin. Empty = everyone the
+      ALB sign-in admits (the IdP's own assignment is the access control). The
+      match is on the email or preferred_username claim the IdP returns.
+
 Rules:
+
+  AutoSigninNeedsOidcFrontDoor:
+    RuleCondition: !Equals [!Ref AutoSignin, 'on']
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref AccessMode, front-door]
+          - !Equals [!Ref AuthProvider, oidc]
+        AssertDescription: AutoSignin=on needs AccessMode=front-door and AuthProvider=oidc.
+  AutoSigninRedirectNeedsBridge:
+    RuleCondition: !Equals [!Ref AutoSigninRedirect, 'on']
+    Assertions:
+      - Assert: !Equals [!Ref AutoSignin, 'on']
+        AssertDescription: AutoSigninRedirect=on needs AutoSignin=on.
 
   FrontDoorNeedsDomain:
     RuleCondition: !Equals [!Ref AccessMode, front-door]
@@ -497,6 +544,13 @@ Conditions:
   IsOidc: !And
     - !Condition IsFrontDoor
     - !Equals [!Ref AuthProvider, oidc]
+  # The sign-in bridge exists only on an OIDC front door that asked for it.
+  HasSignin: !And
+    - !Condition IsOidc
+    - !Equals [!Ref AutoSignin, 'on']
+  HasSigninRedirect: !And
+    - !Condition HasSignin
+    - !Equals [!Ref AutoSigninRedirect, 'on']
   CreateNetwork: !Equals [!Ref NetworkMode, create]
   UseExistingNetwork: !Equals [!Ref NetworkMode, existing]
   CreateNatGateway: !And
@@ -1053,6 +1107,30 @@ Resources:
       ToPort: 5476
       DestinationSecurityGroupId: !Ref HostSg
       Description: Gateway port on the host
+
+  # Sign-in bridge port. Same shape as the Gateway port: from the ALB's security
+  # group only. The bridge binds the host's private address, never 0.0.0.0.
+  SigninHostIngressFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasSignin
+    Properties:
+      GroupId: !Ref HostSg
+      IpProtocol: tcp
+      FromPort: 5477
+      ToPort: 5477
+      SourceSecurityGroupId: !Ref AlbSg
+      Description: Sign-in bridge port, from the internal ALB only
+
+  SigninAlbEgressToHost:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: HasSignin
+    Properties:
+      GroupId: !Ref AlbSg
+      IpProtocol: tcp
+      FromPort: 5477
+      ToPort: 5477
+      DestinationSecurityGroupId: !Ref HostSg
+      Description: Sign-in bridge port on the host
 
   AlbEgressToIdp:
     Type: AWS::EC2::SecurityGroupEgress
@@ -1745,6 +1823,255 @@ Resources:
                     os.unlink(tgz)
                     shutil.rmtree(new, ignore_errors=True)
                     shutil.rmtree(old, ignore_errors=True)
+            /usr/local/bin/crew-signin.py:
+              mode: '000644'
+              owner: root
+              group: root
+              content: |
+                #!/usr/bin/env python3
+                import base64, json, os, re, socket, subprocess, sys, tempfile, threading, time, urllib.request
+                from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+                DOMAIN = os.environ.get('SIGNIN_DOMAIN', '')
+                ALB = os.environ.get('SIGNIN_ALB_ARN', '')
+                REGION = os.environ.get('SIGNIN_REGION', '')
+                ALLOWED = {e.strip().lower() for e in os.environ.get('SIGNIN_ALLOWED', '').split(',') if e.strip()}
+                PORT = int(os.environ.get('SIGNIN_PORT', '5477'))
+                OPENSSL = '/usr/bin/openssl'
+                MINT = ['/usr/bin/sudo', '-n', '/usr/bin/docker', 'exec', 'crew', 'kirocrew', 'token', '--ttl', '20h']
+                KID_RE = re.compile(r'^[0-9A-Fa-f-]{20,64}$')
+                TOKEN_RE = re.compile(rb'[?&]token=([A-Za-z0-9._~-]{20,4000})')
+                THROTTLE_SECS = 5
+
+                _keys, _last = {}, {}
+                _lock, _mint_lock = threading.Lock(), threading.Lock()
+
+
+                class Reject(Exception):
+                    pass
+
+
+                class Unavailable(Exception):
+                    pass
+
+
+                def audit(event, who='-', why='-'):
+                    # One line per request to the journal. Never the token, never a header value.
+                    print(json.dumps({'event': event, 'who': who, 'why': why}), file=sys.stderr, flush=True)
+
+
+                def b64d(s):
+                    return base64.urlsafe_b64decode(s.rstrip('=') + '=' * (-len(s.rstrip('=')) % 4))
+
+
+                def der_sig(raw):
+                    def i(b):
+                        b = b.lstrip(b'\0') or b'\0'
+                        return b'\x02' + bytes([len(b) + (b[0] >> 7)]) + (b'\0' if b[0] >> 7 else b'') + b
+                    body = i(raw[:32]) + i(raw[32:])
+                    return b'\x30' + bytes([len(body)]) + body
+
+
+                def pubkey(kid):
+                    with _lock:
+                        if kid in _keys:
+                            return _keys[kid]
+                    url = 'https://public-keys.auth.elb.%s.amazonaws.com/%s' % (REGION, kid)
+                    with urllib.request.urlopen(url, timeout=5) as r:
+                        pem = r.read(4096)
+                    if not pem.startswith(b'-----BEGIN PUBLIC KEY-----'):
+                        raise Reject('key')
+                    with _lock:
+                        _keys[kid] = pem
+                    return pem
+
+
+                def ec_verify(pem, msg, raw_sig):
+                    with tempfile.TemporaryDirectory() as d:
+                        k, s = os.path.join(d, 'k.pem'), os.path.join(d, 's.der')
+                        open(k, 'wb').write(pem)
+                        open(s, 'wb').write(der_sig(raw_sig))
+                        r = subprocess.run([OPENSSL, 'dgst', '-sha256', '-verify', k, '-signature', s],
+                                           input=msg, capture_output=True, timeout=10)
+                    return r.returncode == 0
+
+
+                def verify(jwt, now=None):
+                    """Check the x-amzn-oidc-data JWT the ALB added. Returns its claims or raises Reject."""
+                    parts = jwt.split('.')
+                    if len(parts) != 3:
+                        raise Reject('malformed')
+                    try:
+                        hdr, claims, sig = json.loads(b64d(parts[0])), json.loads(b64d(parts[1])), b64d(parts[2])
+                    except Exception:
+                        raise Reject('malformed')
+                    if hdr.get('alg') != 'ES256' or len(sig) != 64:
+                        raise Reject('alg')
+                    if not ALB or hdr.get('signer') != ALB:
+                        raise Reject('signer')
+                    kid = hdr.get('kid')
+                    if not isinstance(kid, str) or not KID_RE.match(kid):
+                        raise Reject('kid')
+                    exp = claims.get('exp')
+                    if not isinstance(exp, (int, float)) or exp < (time.time() if now is None else now):
+                        raise Reject('expired')
+                    try:
+                        ok = ec_verify(pubkey(kid), (parts[0] + '.' + parts[1]).encode(), sig)
+                    except Reject:
+                        raise
+                    except Exception:
+                        raise Unavailable('key fetch or openssl failed')
+                    if not ok:
+                        raise Reject('signature')
+                    return claims
+
+
+                def throttled(sub):
+                    with _lock:
+                        now = time.monotonic()
+                        if len(_last) > 1000:
+                            _last.clear()
+                        if now - _last.get(sub, -1e9) < THROTTLE_SECS:
+                            return True
+                        _last[sub] = now
+                        return False
+
+
+                def mint():
+                    with _mint_lock:
+                        r = subprocess.run(MINT, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+                    m = TOKEN_RE.search(r.stdout) if r.returncode == 0 else None
+                    if not m:
+                        raise Unavailable('mint failed rc=%d' % r.returncode)
+                    return m.group(1).decode()
+
+
+                class Handler(BaseHTTPRequestHandler):
+                    server_version = 'crew-signin'
+                    sys_version = ''
+                    protocol_version = 'HTTP/1.1'
+                    timeout = 10
+
+                    def log_message(self, *a):
+                        pass
+
+                    def reply(self, code, text, extra=()):
+                        body = (text + '\n').encode()
+                        self.send_response(code)
+                        for k, v in (('Content-Type', 'text/plain; charset=utf-8'), ('Content-Length', str(len(body))),
+                                     ('Cache-Control', 'no-store'), ('Referrer-Policy', 'no-referrer'),
+                                     ('Connection', 'close')) + tuple(extra):
+                            self.send_header(k, v)
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_GET(self):
+                        path = self.path.split('?', 1)[0]
+                        if path == '/healthz':
+                            return self.reply(200, 'ok')
+                        if path != '/signin':
+                            return self.reply(404, 'Not found')
+                        jwt = self.headers.get('x-amzn-oidc-data', '')
+                        who = '-'
+                        try:
+                            if not jwt:
+                                audit('deny', why='no identity header')
+                                return self.reply(401, 'Sign-in is only available through the dashboard address.')
+                            claims = verify(jwt)
+                            sub = str(claims.get('sub') or '')
+                            who = str(claims.get('email') or claims.get('preferred_username') or sub or '-')[:120]
+                            if not sub:
+                                raise Reject('no sub')
+                            if ALLOWED and not ({str(claims.get('email', '')).lower(), str(claims.get('preferred_username', '')).lower()} & ALLOWED):
+                                raise Reject('not on allowlist')
+                            if throttled(sub):
+                                audit('throttle', who)
+                                return self.reply(429, 'Please wait a few seconds and try again.', [('Retry-After', str(THROTTLE_SECS))])
+                            tok = mint()
+                            audit('signin', who)
+                            return self.reply(302, 'Signing you in', [('Location', 'https://%s/?token=%s' % (DOMAIN, tok))])
+                        except Reject as e:
+                            audit('deny', who, str(e))
+                            return self.reply(403, 'This account cannot sign in here.')
+                        except Exception as e:
+                            audit('error', who, type(e).__name__)  # type only: a message could carry a secret
+                            return self.reply(503, 'Kiro Crew is not ready yet. Try again in a minute.')
+
+
+                def own_ip():
+                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    s.connect(('10.255.255.255', 1))  # no packet is sent; this only picks the interface
+                    return s.getsockname()[0]
+
+
+                def main():
+                    if not (DOMAIN and ALB and REGION):
+                        sys.exit('SIGNIN_DOMAIN, SIGNIN_ALB_ARN and SIGNIN_REGION must be set')
+                    ip = own_ip()  # the private address only: never 0.0.0.0, never a public one
+                    srv = ThreadingHTTPServer((ip, PORT), Handler)
+                    srv.daemon_threads = True
+                    audit('start', why='%s:%d' % (ip, PORT))
+                    srv.serve_forever()
+
+
+                if __name__ == '__main__':
+                    main()
+            /usr/local/bin/crew-signin-setup.sh:
+              mode: '000755'
+              owner: root
+              group: root
+              content: |
+                #!/bin/bash
+                # Run by cfn-init (every boot and every manual cfn-init). Arg 1 is the AutoSignin parameter.
+                set -u
+                if [ "${1:-off}" != on ]; then
+                  systemctl disable --now crew-signin.service 2>/dev/null || true
+                  exit 0
+                fi
+                id crewsignin >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin crewsignin
+                visudo -cf /etc/sudoers.d/crew-signin >/dev/null || { rm -f /etc/sudoers.d/crew-signin; echo "bad sudoers file removed; bridge not started"; exit 1; }
+                systemctl daemon-reload
+                systemctl enable crew-signin.service
+                systemctl restart crew-signin.service
+            /etc/sudoers.d/crew-signin:
+              mode: '000440'
+              owner: root
+              group: root
+              content: |
+                Defaults:crewsignin !use_pty
+                crewsignin ALL=(root) NOPASSWD: /usr/bin/docker exec crew kirocrew token --ttl 20h
+            /etc/systemd/system/crew-signin.service:
+              mode: '000644'
+              owner: root
+              group: root
+              content: !Sub
+                - |
+                  [Unit]
+                  Description=Kiro Crew sign-in bridge (ALB identity to dashboard session)
+                  After=network-online.target docker.service
+                  Wants=network-online.target
+                  [Service]
+                  User=crewsignin
+                  Group=crewsignin
+                  Environment="SIGNIN_DOMAIN=${Domain}"
+                  Environment="SIGNIN_ALB_ARN=${AlbArn}"
+                  Environment="SIGNIN_REGION=${AWS::Region}"
+                  Environment="SIGNIN_ALLOWED=${Allowed}"
+                  ExecStart=/usr/bin/python3 -I /usr/local/bin/crew-signin.py
+                  Restart=always
+                  RestartSec=5
+                  PrivateTmp=yes
+                  ProtectHome=yes
+                  ProtectSystem=full
+                  [Install]
+                  WantedBy=multi-user.target
+                - Domain: !Ref DomainName
+                  AlbArn: !If [HasSignin, !Ref LoadBalancer, '']
+                  Allowed: !Ref AutoSigninAllowedEmails
+          commands:
+            10-signin-bridge:
+              command: !Sub '/usr/local/bin/crew-signin-setup.sh ${AutoSignin}'
+              ignoreErrors: 'true'
     Properties:
       LaunchTemplateName: !Sub '${AWS::StackName}-${OwnerTag}'
       LaunchTemplateData:
@@ -2521,7 +2848,10 @@ Resources:
       # Boot installs docker and efs-utils, fetches the seccomp profile, mounts
       # S3 Files and pulls the image. Measured at roughly 2-3 minutes.
       HealthCheckGracePeriod: 600
-      TargetGroupARNs: !If [IsFrontDoor, [!Ref TargetGroup], !Ref 'AWS::NoValue']
+      TargetGroupARNs: !If
+        - IsFrontDoor
+        - !If [HasSignin, [!Ref TargetGroup, !Ref SigninTargetGroup], [!Ref TargetGroup]]
+        - !Ref 'AWS::NoValue'
       MetricsCollection:
         - Granularity: 1Minute
       Tags:
@@ -2900,6 +3230,153 @@ Resources:
           Order: 2
           TargetGroupArn: !Ref TargetGroup
 
+  # ============================================================ automatic sign-in
+  # Why this exists: Crew has no trusted-header or OIDC login, so the ALB sign-in
+  # does not sign anyone in to the dashboard. /signin forwards to a bridge on the
+  # host. The ALB has already authenticated the caller and adds x-amzn-oidc-data;
+  # the bridge verifies that JWT, mints a one-shot dashboard token through
+  # 'docker exec crew kirocrew token' and answers 302 to https://<DomainName>/?token=...
+  # The browser follows it and Crew sets its cookies. See runbook.md, Automatic sign-in.
+  SigninTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: HasSignin
+    Properties:
+      Name: !Sub '${AWS::StackName}-${OwnerTag}-si'
+      VpcId: !If [CreateNetwork, !Ref Vpc, !Ref VpcId]
+      TargetType: instance
+      Protocol: HTTP
+      Port: 5477
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: {HttpCode: '200'}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+
+  # Priority 2: /signin. authenticate-oidc runs first, so the bridge only ever sees
+  # a request the ALB signed in, with the identity JWT attached.
+  SigninListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HasSignin
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 2
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: [/signin]
+      Actions:
+        - Type: authenticate-oidc
+          Order: 1
+          AuthenticateOidcConfig:
+            Issuer: !Ref OidcIssuer
+            AuthorizationEndpoint: !Ref OidcAuthorizationEndpoint
+            TokenEndpoint: !Ref OidcTokenEndpoint
+            UserInfoEndpoint: !Ref OidcUserInfoEndpoint
+            ClientId: !Ref OidcClientId
+            ClientSecret: !Sub '{{resolve:secretsmanager:${OidcClientSecretArn}:SecretString}}'
+            Scope: !Ref OidcScope
+            SessionTimeout: !Ref OidcSessionTimeout
+            OnUnauthenticatedRequest: authenticate
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref SigninTargetGroup
+
+  # Priorities 3-5 are the redirect, off until AutoSigninRedirect=on. A page load
+  # (Sec-Fetch-Dest: document) that has no dashboard session cookie goes to /signin.
+  # The two rules above it let a link redemption (?token=) and any request that
+  # carries the session cookie through to the Gateway. The ALB cannot test for a
+  # missing cookie, so allow-first, redirect-last is the only order that works.
+  SigninTokenPassRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HasSigninRedirect
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 3
+      Conditions:
+        - Field: query-string
+          QueryStringConfig:
+            Values: [{Key: token, Value: '*'}]
+      Actions:
+        - Type: authenticate-oidc
+          Order: 1
+          AuthenticateOidcConfig:
+            Issuer: !Ref OidcIssuer
+            AuthorizationEndpoint: !Ref OidcAuthorizationEndpoint
+            TokenEndpoint: !Ref OidcTokenEndpoint
+            UserInfoEndpoint: !Ref OidcUserInfoEndpoint
+            ClientId: !Ref OidcClientId
+            ClientSecret: !Sub '{{resolve:secretsmanager:${OidcClientSecretArn}:SecretString}}'
+            Scope: !Ref OidcScope
+            SessionTimeout: !Ref OidcSessionTimeout
+            OnUnauthenticatedRequest: authenticate
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref TargetGroup
+
+  SigninCookiePassRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HasSigninRedirect
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 4
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: Cookie
+            Values: ['*mc_token_*']
+      Actions:
+        - Type: authenticate-oidc
+          Order: 1
+          AuthenticateOidcConfig:
+            Issuer: !Ref OidcIssuer
+            AuthorizationEndpoint: !Ref OidcAuthorizationEndpoint
+            TokenEndpoint: !Ref OidcTokenEndpoint
+            UserInfoEndpoint: !Ref OidcUserInfoEndpoint
+            ClientId: !Ref OidcClientId
+            ClientSecret: !Sub '{{resolve:secretsmanager:${OidcClientSecretArn}:SecretString}}'
+            Scope: !Ref OidcScope
+            SessionTimeout: !Ref OidcSessionTimeout
+            OnUnauthenticatedRequest: authenticate
+        - Type: forward
+          Order: 2
+          TargetGroupArn: !Ref TargetGroup
+
+  SigninRedirectRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: HasSigninRedirect
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 5
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: Sec-Fetch-Dest
+            Values: [document]
+      Actions:
+        - Type: authenticate-oidc
+          Order: 1
+          AuthenticateOidcConfig:
+            Issuer: !Ref OidcIssuer
+            AuthorizationEndpoint: !Ref OidcAuthorizationEndpoint
+            TokenEndpoint: !Ref OidcTokenEndpoint
+            UserInfoEndpoint: !Ref OidcUserInfoEndpoint
+            ClientId: !Ref OidcClientId
+            ClientSecret: !Sub '{{resolve:secretsmanager:${OidcClientSecretArn}:SecretString}}'
+            Scope: !Ref OidcScope
+            SessionTimeout: !Ref OidcSessionTimeout
+            OnUnauthenticatedRequest: authenticate
+        - Type: redirect
+          Order: 2
+          RedirectConfig:
+            Protocol: '#{protocol}'
+            Host: '#{host}'
+            Port: '#{port}'
+            Path: /signin
+            Query: ''
+            StatusCode: HTTP_302
+
   WebAcl:
     Type: AWS::WAFv2::WebACL
     Condition: IsFrontDoor
@@ -3110,6 +3587,10 @@ Outputs:
     Condition: IsFrontDoor
     Description: Public HTTPS entry point, behind WAF then Cognito then Crew's own token.
     Value: !Sub 'https://${DomainName}'
+  SigninUrl:
+    Condition: HasSignin
+    Description: Open this once after sign-in at the front door to land in the dashboard with a session.
+    Value: !Sub 'https://${DomainName}/signin'
   ConnectorRedirectUri:
     Condition: IsFrontDoor
     Description: >-

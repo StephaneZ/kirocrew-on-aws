@@ -269,6 +269,9 @@ and the template object uploaded before validation runs.
 | `ExtraNpmPackages` | — | Optional, any `AccessMode`. Comma- or space-separated npm registry specs the host installs into the data home before the gateway starts, such as the ACP adapters of the coding agents. Empty = nothing is downloaded, installed or checked. **The crew image has no Node.js, so a non-empty value also downloads a pinned Node.js** (`NodeVersion`) into the data home, and needs `curl` and `python3` in the image or the gateway does not start. See [Pre-installing agent CLIs](#pre-installing-agent-clis) |
 | `NodeVersion` | `24.23.0` | Exact Node.js version (the Krypton LTS line) downloaded from nodejs.org when `ExtraNpmPackages` is not empty. The template pins the SHA-256 of `24.23.0`, `26.14.0` and `22.23.5`; any other version needs `NodeSha256`. Ignored when `ExtraNpmPackages` is empty |
 | `NodeSha256` | — | Optional. SHA-256 of `node-v<NodeVersion>-linux-arm64.tar.gz` from that release's `SHASUMS256.txt`. Empty uses the hash pinned in the template. The host refuses a download whose hash differs |
+| `AutoSignin` | `off` | `AuthProvider=oidc` only. `on` adds the ALB path `/signin` and a sign-in bridge on the host, so a person who passed the front-door sign-in lands in the dashboard without a hand-made token. Everyone the front door admits becomes the dashboard owner. See [Automatic sign-in](runbook.md#automatic-sign-in) |
+| `AutoSigninRedirect` | `off` | Needs `AutoSignin=on`. `on` sends a page load that has no dashboard session cookie to `/signin`. Turn it on after `/signin` works |
+| `AutoSigninAllowedEmails` | — | Optional comma-separated email list for `/signin`. Empty = everyone the front door admits |
 
 ### Company sign-in defaults
 

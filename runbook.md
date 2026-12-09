@@ -553,9 +553,10 @@ key, expect one `chat_tag_grants ... not certified at boot; quarantined` pair, o
 **MCP Servers**, select **Retry server** on each quarantined `kirocrew-*` row (`kirocrew-core`,
 `-cron`, `-guide`, `-mate`).
 
-**First sign-in on a host with a persisted key.** No automatic sign-in exists: Crew has no
-trusted-header or OIDC login for its own dashboard, so the front door's sign-in does not sign you
-in to Crew. Mint one token per person, with the browser already open at the token banner:
+**First sign-in on a host with a persisted key.** Crew has no trusted-header or OIDC login for its
+own dashboard, so the front door's sign-in does not sign you in to Crew by itself. With
+`AutoSignin=on` the bridge in [Automatic sign-in](#automatic-sign-in) does it for you. Without it,
+mint one token per person, with the browser already open at the token banner:
 
 1. `sudo docker exec crew kirocrew token --ttl 20h` (20 hours is the maximum session). Read the
    token the way the section above shows, and paste it into the banner within 5 minutes. The token
@@ -567,6 +568,40 @@ in to Crew. Mint one token per person, with the browser already open at the toke
 **Upstream.** The real fix is in Crew: treat errno 31 and 524 as "no hard links" in
 `owner_only_files._LINK_UNSUPPORTED_ERRNOS`, and make `kirocrew doctor` say when the Gateway runs
 on an ephemeral signing key. Then this section and `crew-seed.sh` can go.
+
+## Automatic sign-in
+
+Optional, `AuthProvider=oidc` only. Parameters: `AutoSignin` (`off`/`on`), `AutoSigninRedirect`
+(`off`/`on`), `AutoSigninAllowedEmails` (empty = everyone the ALB admits).
+
+How it works: the ALB rule for `/signin` runs `authenticate-oidc`, then forwards to a small bridge
+(`crew-signin.py`, port 5477, the host's private address only, security group open to the ALB only).
+The ALB adds the signed identity header `x-amzn-oidc-data`. The bridge checks it (ES256 signature
+against the ALB public key for the region, `signer` equals this stack's ALB, not expired), runs
+`docker exec crew kirocrew token --ttl 20h` through one exact `sudo` rule, and answers
+`302 https://<DomainName>/?token=<one-time token>`. Crew redeems that link on any page and sets the
+session cookie and the refresh cookie. The token is never logged. The journal line per request
+names the user and the result (`journalctl -u crew-signin`).
+
+- **Everyone who passes the ALB sign-in becomes the dashboard owner.** Crew's token has one
+  identity. Access control is the IdP's assignment (invite-only app), plus the optional email list.
+- **Rollout.** 1) `AutoSignin=on`, `AutoSigninRedirect=off`. 2) On the host, once:
+  `sudo /opt/aws/bin/cfn-init -s <stack> -r LaunchTemplate --region us-east-1` (a rebuilt host does
+  it by itself at boot). 3) Open `https://<DomainName>/signin` in a browser. 4) Set
+  `AutoSigninRedirect=on`: a page load with no session cookie then goes to `/signin` by itself.
+- **Redirect rules.** Priorities 3 to 5: a `?token=` link and a request with an `mc_token_` cookie
+  pass to the Gateway; any other page load (`Sec-Fetch-Dest: document`) is sent to `/signin`.
+  Browsers that send no `Sec-Fetch-Dest` header get the old banner; they open `/signin` by hand.
+- **Refresh cookie.** Crew scopes it to `/api/auth`, so a page load never carries it. After the
+  20 hour session cookie ends, the next page load goes through `/signin` again (silent while the
+  ALB session, `OidcSessionTimeout`, is valid).
+- **Off switch.** `AutoSigninRedirect=off` removes the redirect. `AutoSignin=off` removes the
+  bridge target and rules; the unit stops at the next cfn-init.
+- **Size.** None of this is in UserData (unchanged). It ships in the LaunchTemplate's `Init`
+  metadata like `crew-migrate.py`. Changing it does not replace the host.
+- **Known limit.** The link token is in the redirect URL, so it reaches the ALB and CloudFront
+  access logs and browser history. It lives 5 minutes. Crew's link path accepts it again inside
+  that window. A later change can do the exchange on the host and pass only the cookies.
 
 ## UserData size limit (16384 bytes)
 
