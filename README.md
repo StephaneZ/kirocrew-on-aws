@@ -455,9 +455,13 @@ from it, use the discovery document. Replace the `<...>` placeholders.
 
 Notes per IdP:
 
-- **Microsoft Entra ID:** register an app with the Web platform (single tenant) and set
-  `requestedAccessTokenVersion` to `2` in the app manifest so the v2.0 issuer matches. To restrict sign-in,
-  set **Assignment required** on the app's Enterprise application and assign users or groups.
+- **Microsoft Entra ID:** register an app with the Web platform and set `requestedAccessTokenVersion` to `2`
+  in the app manifest so the v2.0 issuer matches. The registration may be multi-tenant, but the three endpoint
+  values (`https://login.microsoftonline.com/<tenant-id>/v2.0`, `.../oauth2/v2.0/authorize`,
+  `.../oauth2/v2.0/token`) must carry the tenant ID of the directory the users sign in from. Users from another
+  tenant get `AADSTS50020` unless their own tenant ID is used. The admin of that tenant must grant consent once at
+  `https://login.microsoftonline.com/<tenant-id>/adminconsent?client_id=<app-id>`. To restrict sign-in, set
+  **Assignment required** on the app's Enterprise application (invite-only) and assign users or groups.
   `<tenant-id>` is the Directory (tenant) ID. `graph.microsoft.com` also needs 443 egress.
 - **Okta:** a custom authorization server uses `https://<okta-domain>/oauth2/<server-id>` as the issuer, with
   `.../v1/authorize`, `.../v1/token` and `.../v1/userinfo` under it. Check the discovery document of the server
